@@ -68,3 +68,8 @@ The current migrator file exports a `FirestoreD1Migrator` class, but the reviewe
 ## 5. Production safety
 
 Do not run a production export, import, deployment, or backend cutover as part of this documentation or code review. Firebase must remain untouched until the user explicitly approves a separately reviewed migration plan.
+
+
+### Membership timestamp and schema constraint
+
+The target schema in `cloudflare-prototype/migrations/0001_initial_schema.sql` defines both `clinic_memberships.created_at` and `clinic_memberships.updated_at` as `TEXT NOT NULL`. The Firestore rules require `createdAt` and `updatedAt` on the clinic document, but those are clinic-level timestamps and are not evidence of when each individual user's membership was created or updated. The reviewed source model does not establish per-membership timestamps. Consequently, neither copying clinic timestamps onto membership rows nor inserting null values is a valid lossless mapping under the current schema. The membership migration remains blocked until the source semantics and an explicit, approved target-schema/data-contract change are established. Do not alter the NOT NULL constraints or fabricate timestamps as a workaround.
