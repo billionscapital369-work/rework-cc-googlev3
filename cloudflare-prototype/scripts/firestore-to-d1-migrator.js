@@ -94,7 +94,7 @@ export class FirestoreD1Migrator {
     }
 
     const hasPasswordHash = typeof rawUser.passwordHash === "string" && rawUser.passwordHash.trim().length > 0;
-    const explicitStatus = String(rawUser.status || "").trim().toUpperCase();
+    const explicitStatus = rawUser.status != null ? String(rawUser.status).trim().toUpperCase() : null;
     const status =
       explicitStatus === "DISABLED"
         ? "DISABLED"
@@ -111,11 +111,11 @@ export class FirestoreD1Migrator {
     return {
       uid,
       email: cleanEmail,
-      display_name: rawUser.displayName != null ? String(rawUser.displayName).trim() : "",
-      auth_origin: rawUser.authOrigin != null ? String(rawUser.authOrigin).trim() : "FIREBASE_MIGRATED",
-      password_hash: hasPasswordHash ? rawUser.passwordHash.trim() : "",
-      salt: rawUser.salt != null ? String(rawUser.salt).trim() : "",
-      iterations: rawUser.iterations != null ? Number(rawUser.iterations) : 100000,
+      display_name: rawUser.displayName != null ? String(rawUser.displayName).trim() : null,
+      auth_origin: rawUser.authOrigin != null ? String(rawUser.authOrigin).trim() : null,
+      password_hash: hasPasswordHash ? rawUser.passwordHash.trim() : null,
+      salt: rawUser.salt != null ? String(rawUser.salt).trim() : null,
+      iterations: rawUser.iterations != null ? Number(rawUser.iterations) : null,
       role: roleRaw,
       status,
       account_status: accountStatus,
@@ -166,7 +166,7 @@ export class FirestoreD1Migrator {
       throw new Error(`CLINIC_MISSING_UPDATED_AT:${clinicId}`);
     }
 
-    const themeId = clinic.themeId != null ? String(clinic.themeId).trim() : "teal";
+    const themeId = clinic.themeId != null ? String(clinic.themeId).trim() : null;
     if (themeId && !VALID_THEMES.has(themeId)) {
       report.unknownEnums.push({ entity: "clinic", id: clinicId, field: "themeId", value: clinic.themeId });
       throw new Error(`UNKNOWN_CLINIC_THEME:${clinicId}:${clinic.themeId}`);
@@ -187,7 +187,7 @@ export class FirestoreD1Migrator {
     return {
       id: clinicId,
       owner_uid: String(clinic.ownerUid).trim(),
-      active: clinic.active != null ? (clinic.active ? 1 : 0) : 1,
+      active: clinic.active != null ? (clinic.active ? 1 : 0) : null,
       theme_id: themeId,
       clinic_name: String(clinic.clinicName).trim(),
       town_or_city: String(clinic.townOrCity).trim(),
@@ -200,26 +200,26 @@ export class FirestoreD1Migrator {
       working_days_json: clinic.workingDays != null ? JSON.stringify(clinic.workingDays) : null,
       working_hours: clinic.workingHours != null ? String(clinic.workingHours).trim() : null,
       clinic_info: clinic.clinicInfo != null ? String(clinic.clinicInfo).trim() : null,
-      setup_completed: clinic.setupCompleted != null ? (clinic.setupCompleted ? 1 : 0) : 1,
+      setup_completed: clinic.setupCompleted != null ? (clinic.setupCompleted ? 1 : 0) : null,
       upi_id: String(clinic.upiId).trim(),
       upi_payee_name: String(clinic.upiPayeeName).trim(),
       min_advance_inr: clinic.minAdvanceInr != null ? Number(clinic.minAdvanceInr) : null,
       daily_capacity: clinic.dailyCapacity != null ? Number(clinic.dailyCapacity) : null,
-      sunday_closed: clinic.sundayClosed != null ? (clinic.sundayClosed ? 1 : 0) : 1,
+      sunday_closed: clinic.sundayClosed != null ? (clinic.sundayClosed ? 1 : 0) : null,
       doctor_location_status: docLoc,
       consultation_status: consultStatus,
       active_operating_date: clinic.activeOperatingDate != null ? String(clinic.activeOperatingDate).trim() : null,
-      current_queue_number: clinic.currentQueueNumber != null ? Number(clinic.currentQueueNumber) : 0,
+      current_queue_number: clinic.currentQueueNumber != null ? Number(clinic.currentQueueNumber) : null,
       current_appointment_id: clinic.currentAppointmentId != null ? String(clinic.currentAppointmentId).trim() : null,
       extended_hours_note: clinic.extendedHoursNote != null ? String(clinic.extendedHoursNote).trim() : null,
-      drive_connected: clinic.driveConnected != null ? (clinic.driveConnected ? 1 : 0) : 0,
+      drive_connected: clinic.driveConnected != null ? (clinic.driveConnected ? 1 : 0) : null,
       drive_account_email: clinic.driveAccountEmail != null ? String(clinic.driveAccountEmail).trim() : null,
       drive_folder_name: clinic.driveFolderName != null ? String(clinic.driveFolderName).trim() : null,
       drive_last_backup_at: clinic.driveLastBackupAt != null ? String(clinic.driveLastBackupAt).trim() : null,
-      auto_backup_enabled: clinic.auto_backup_enabled != null ? (clinic.auto_backup_enabled ? 1 : 0) : 1,
-      whatsapp_enabled: clinic.whatsappEnabled != null ? (clinic.whatsappEnabled ? 1 : 0) : 0,
+      auto_backup_enabled: clinic.auto_backup_enabled != null ? (clinic.auto_backup_enabled ? 1 : 0) : null,
+      whatsapp_enabled: clinic.whatsappEnabled != null ? (clinic.whatsappEnabled ? 1 : 0) : null,
       whatsapp_api_key: clinic.whatsappApiKey != null ? String(clinic.whatsappApiKey).trim() : null,
-      voice_alerts_enabled: clinic.voiceAlertsEnabled != null ? (clinic.voiceAlertsEnabled ? 1 : 0) : 1,
+      voice_alerts_enabled: clinic.voiceAlertsEnabled != null ? (clinic.voiceAlertsEnabled ? 1 : 0) : null,
       created_at: String(clinic.createdAt).trim(),
       updated_at: String(clinic.updatedAt).trim(),
       upi_qr_image_data: clinic.upiQrImageData != null ? String(clinic.upiQrImageData).trim() : null,
@@ -243,11 +243,11 @@ export class FirestoreD1Migrator {
     return {
       clinic_id: clinicId,
       uid: mem.uid.trim(),
-      is_owner: mem.isOwner != null ? (mem.isOwner ? 1 : 0) : 0,
-      is_staff: mem.isStaff != null ? (mem.isStaff ? 1 : 0) : 0,
-      is_doctor: mem.isDoctor != null ? (mem.isDoctor ? 1 : 0) : 0,
-      is_receptionist: mem.isReceptionist != null ? (mem.isReceptionist ? 1 : 0) : 0,
-      active: mem.active != null ? (mem.active ? 1 : 0) : 1,
+      is_owner: mem.isOwner != null ? (mem.isOwner ? 1 : 0) : null,
+      is_staff: mem.isStaff != null ? (mem.isStaff ? 1 : 0) : null,
+      is_doctor: mem.isDoctor != null ? (mem.isDoctor ? 1 : 0) : null,
+      is_receptionist: mem.isReceptionist != null ? (mem.isReceptionist ? 1 : 0) : null,
+      active: mem.active != null ? (mem.active ? 1 : 0) : null,
       created_at: String(mem.createdAt).trim(),
       updated_at: String(mem.updatedAt).trim()
     };
@@ -292,29 +292,29 @@ export class FirestoreD1Migrator {
       clinic_id: clinicId,
       id: doctorId,
       doctor_id: doctorId,
-      uid: doc.uid != null ? String(doc.uid).trim() : "",
-      email: doc.email != null ? String(doc.email).trim().toLowerCase() : "",
+      uid: doc.uid != null ? String(doc.uid).trim() : null,
+      email: doc.email != null ? String(doc.email).trim().toLowerCase() : null,
       name: String(doc.name).trim(),
-      designation: doc.designation != null ? String(doc.designation).trim() : "",
+      designation: doc.designation != null ? String(doc.designation).trim() : null,
       specialization: String(doc.specialization).trim(),
-      qualification: doc.qualification != null ? String(doc.qualification).trim() : "",
-      contact_number: doc.contactNumber != null ? String(doc.contactNumber).trim() : "",
-      description: doc.description != null ? String(doc.description).trim() : "",
-      active: doc.active != null ? (doc.active ? 1 : 0) : 1,
-      working_days_json: doc.workingDays != null ? JSON.stringify(doc.workingDays) : "[1,2,3,4,5,6]",
-      start_time: doc.startTime != null ? String(doc.startTime).trim() : "09:00",
-      end_time: doc.endTime != null ? String(doc.endTime).trim() : "17:00",
+      qualification: doc.qualification != null ? String(doc.qualification).trim() : null,
+      contact_number: doc.contactNumber != null ? String(doc.contactNumber).trim() : null,
+      description: doc.description != null ? String(doc.description).trim() : null,
+      active: doc.active != null ? (doc.active ? 1 : 0) : null,
+      working_days_json: doc.workingDays != null ? JSON.stringify(doc.workingDays) : null,
+      start_time: doc.startTime != null ? String(doc.startTime).trim() : null,
+      end_time: doc.endTime != null ? String(doc.endTime).trim() : null,
       current_location_status: locStatus,
       consultation_status: consultStatus,
-      active_operating_date: doc.activeOperatingDate != null ? String(doc.activeOperatingDate).trim() : "",
-      current_queue_number: doc.currentQueueNumber != null ? Number(doc.currentQueueNumber) : 0,
-      current_appointment_id: doc.currentAppointmentId != null ? String(doc.currentAppointmentId).trim() : "",
-      extended_hours_note: doc.extendedHoursNote != null ? String(doc.extendedHoursNote).trim() : "",
-      is_removed: doc.isRemoved != null ? (doc.isRemoved ? 1 : 0) : 0,
-      removed_at: doc.removedAt != null ? String(doc.removedAt).trim() : "",
+      active_operating_date: doc.activeOperatingDate != null ? String(doc.activeOperatingDate).trim() : null,
+      current_queue_number: doc.currentQueueNumber != null ? Number(doc.currentQueueNumber) : null,
+      current_appointment_id: doc.currentAppointmentId != null ? String(doc.currentAppointmentId).trim() : null,
+      extended_hours_note: doc.extendedHoursNote != null ? String(doc.extendedHoursNote).trim() : null,
+      is_removed: doc.isRemoved != null ? (doc.isRemoved ? 1 : 0) : null,
+      removed_at: doc.removedAt != null ? String(doc.removedAt).trim() : null,
       created_at: String(doc.createdAt).trim(),
       updated_at: String(doc.updatedAt).trim(),
-      photo_image_data: doc.photoImageData != null ? String(doc.photoImageData).trim() : ""
+      photo_image_data: doc.photoImageData != null ? String(doc.photoImageData).trim() : null
     };
   }
 
@@ -338,6 +338,14 @@ export class FirestoreD1Migrator {
     if (!appt.doctorId || !String(appt.doctorId).trim()) {
       report.missingFields.push({ entity: "appointment", id: apptId, field: "doctorId" });
       throw new Error(`APPOINTMENT_MISSING_DOCTOR_ID:${apptId}`);
+    }
+    if (appt.queueNumber == null) {
+      report.missingFields.push({ entity: "appointment", id: apptId, field: "queueNumber" });
+      throw new Error(`APPOINTMENT_MISSING_QUEUE_NUMBER:${apptId}`);
+    }
+    if (!appt.bookingRef || !String(appt.bookingRef).trim()) {
+      report.missingFields.push({ entity: "appointment", id: apptId, field: "bookingRef" });
+      throw new Error(`APPOINTMENT_MISSING_BOOKING_REF:${apptId}`);
     }
     if (!appt.createdAt || !String(appt.createdAt).trim()) {
       report.missingFields.push({ entity: "appointment", id: apptId, field: "createdAt" });
@@ -384,45 +392,43 @@ export class FirestoreD1Migrator {
       throw new Error(`UNKNOWN_OVERRIDE_TYPE:${apptId}:${appt.overrideType}`);
     }
 
-    const queueNumber = appt.queueNumber != null ? Number(appt.queueNumber) : 1;
-
     return {
       clinic_id: clinicId,
       id: apptId,
-      booked_by_uid: appt.bookedByUid != null ? String(appt.bookedByUid).trim() : "",
+      booked_by_uid: appt.bookedByUid != null ? String(appt.bookedByUid).trim() : null,
       doctor_id: String(appt.doctorId).trim(),
-      doctor_uid: appt.doctorUid != null ? String(appt.doctorUid).trim() : "",
-      doctor_name: appt.doctorName != null ? String(appt.doctorName).trim() : "",
-      doctor_specialization: appt.doctorSpecialization != null ? String(appt.doctorSpecialization).trim() : "",
+      doctor_uid: appt.doctorUid != null ? String(appt.doctorUid).trim() : null,
+      doctor_name: appt.doctorName != null ? String(appt.doctorName).trim() : null,
+      doctor_specialization: appt.doctorSpecialization != null ? String(appt.doctorSpecialization).trim() : null,
       operating_date: operatingDate,
-      queue_number: queueNumber,
-      queue_label: appt.queueLabel != null ? String(appt.queueLabel).trim() : `Q-${String(queueNumber).padStart(3, "0")}`,
-      booking_ref: appt.bookingRef != null ? String(appt.bookingRef).trim() : `CQ-${apptId.slice(0, 8).toUpperCase()}`,
-      booking_source: bookingSource || "ONLINE",
+      queue_number: Number(appt.queueNumber),
+      queue_label: appt.queueLabel != null ? String(appt.queueLabel).trim() : null,
+      booking_ref: String(appt.bookingRef).trim(),
+      booking_source: bookingSource,
       patient_name: String(appt.patientName).trim(),
       mobile_number: String(appt.mobileNumber).trim(),
       village_or_town: appt.villageOrTown != null ? String(appt.villageOrTown).trim() : null,
-      mobile_ownership: ownership || "PATIENT_OWN",
-      queue_status: queueStatus || "WAITING",
-      payment_status: paymentStatus || "PENDING",
-      payment_method: paymentMethod || "NONE",
-      advance_amount_inr: appt.advanceAmountInr != null ? Number(appt.advanceAmountInr) : 0,
-      paid_amount_inr: appt.paidAmountInr != null ? Number(appt.paidAmountInr) : 0,
-      refunded_amount_inr: appt.refundedAmountInr != null ? Number(appt.refundedAmountInr) : 0,
+      mobile_ownership: ownership,
+      queue_status: queueStatus,
+      payment_status: paymentStatus,
+      payment_method: paymentMethod,
+      advance_amount_inr: appt.advanceAmountInr != null ? Number(appt.advanceAmountInr) : null,
+      paid_amount_inr: appt.paidAmountInr != null ? Number(appt.paidAmountInr) : null,
+      refunded_amount_inr: appt.refundedAmountInr != null ? Number(appt.refundedAmountInr) : null,
       payment_reference: appt.paymentReference != null ? String(appt.paymentReference).trim() : null,
-      payment_updated_by_uid: appt.paymentUpdatedByUid != null ? String(appt.paymentUpdatedByUid).trim() : "",
+      payment_updated_by_uid: appt.paymentUpdatedByUid != null ? String(appt.paymentUpdatedByUid).trim() : null,
       payment_updated_at: appt.paymentUpdatedAt != null ? String(appt.paymentUpdatedAt).trim() : null,
-      arrived: appt.arrived != null ? (appt.arrived ? 1 : 0) : 0,
-      emergency_priority: appt.emergencyPriority != null ? (appt.emergencyPriority ? 1 : 0) : 0,
-      absent_return_priority: appt.absentReturnPriority != null ? (appt.absentReturnPriority ? 1 : 0) : 0,
-      override_used: appt.overrideUsed != null ? (appt.overrideUsed ? 1 : 0) : 0,
-      override_type: overrideType || "NONE",
+      arrived: appt.arrived != null ? (appt.arrived ? 1 : 0) : null,
+      emergency_priority: appt.emergencyPriority != null ? (appt.emergencyPriority ? 1 : 0) : null,
+      absent_return_priority: appt.absentReturnPriority != null ? (appt.absentReturnPriority ? 1 : 0) : null,
+      override_used: appt.overrideUsed != null ? (appt.overrideUsed ? 1 : 0) : null,
+      override_type: overrideType,
       override_reason: appt.overrideReason != null ? String(appt.overrideReason).trim() : null,
-      override_by_uid: appt.overrideByUid != null ? String(appt.overrideByUid).trim() : "",
-      idempotency_key: appt.idempotencyKey != null ? String(appt.idempotencyKey).trim() : `idem-${apptId}`,
+      override_by_uid: appt.overrideByUid != null ? String(appt.overrideByUid).trim() : null,
+      idempotency_key: appt.idempotencyKey != null ? String(appt.idempotencyKey).trim() : null,
       last_voice_alert_at: appt.lastVoiceAlertAt != null ? String(appt.lastVoiceAlertAt).trim() : null,
-      voice_alert_position: appt.voiceAlertPosition != null ? Number(appt.voiceAlertPosition) : 0,
-      voice_alert_event_id: appt.voiceAlertEventId != null ? String(appt.voiceAlertEventId).trim() : "",
+      voice_alert_position: appt.voiceAlertPosition != null ? Number(appt.voiceAlertPosition) : null,
+      voice_alert_event_id: appt.voiceAlertEventId != null ? String(appt.voiceAlertEventId).trim() : null,
       called_at: appt.calledAt != null ? String(appt.calledAt).trim() : null,
       started_at: appt.startedAt != null ? String(appt.startedAt).trim() : null,
       completed_at: appt.completedAt != null ? String(appt.completedAt).trim() : null,

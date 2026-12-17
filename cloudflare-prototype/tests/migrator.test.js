@@ -31,7 +31,7 @@ test("Firestore-to-D1 Migrator: strict integrity rejection of missing required f
         uid: "user-missing-created",
         email: "nocreated@example.com",
         role: "PATIENT"
-        // missing createdAt & updatedAt -> missing required field rejection (no timestamp invention)
+        // missing createdAt & updatedAt -> missing required field rejection
       }
     ],
     clinics: [
@@ -74,7 +74,7 @@ test("Firestore-to-D1 Migrator: strict integrity rejection of missing required f
       },
       {
         id: "clinic-missing-required",
-        // missing clinicName, townOrCity, doctorName, doctorSpecialization, upiId, upiPayeeName
+        // missing required fields
         ownerUid: "owner-2",
         createdAt: "2026-12-17T00:00:00.000Z",
         updatedAt: "2026-12-17T00:00:00.000Z"
@@ -88,7 +88,6 @@ test("Firestore-to-D1 Migrator: strict integrity rejection of missing required f
   assert.equal(report.dryRun, true);
   assert.equal(report.totalMigratedRecords, 0);
 
-  // Verify missing fields & unknown enums are reported and rejected without fallback defaults
   assert.ok(report.missingFields.length > 0);
   assert.ok(report.unknownEnums.length > 0);
   assert.ok(report.rejectedRecords.length >= 4);
@@ -152,9 +151,6 @@ test("Firestore-to-D1 Migrator: successful valid dataset migration, dry-run zero
   const execMigrator = new FirestoreD1Migrator({ dryRun: false, d1Adapter: d1 });
   const execReport = await execMigrator.migrateDataset(validFirestoreExport);
   assert.equal(execReport.dryRun, false);
-  if (execReport.rejectedRecords.length > 0) {
-    console.log("REJECTED:", execReport.rejectedRecords);
-  }
   assert.equal(execReport.rejectedRecords.length, 0);
 
   const dbCountExec = await d1.prepare("SELECT COUNT(*) AS count FROM clinics").first();
@@ -183,7 +179,7 @@ test("Firestore-to-D1 Migrator: preservation of missing optional fields as null 
         upiPayeeName: "Test Payee",
         createdAt: "2026-12-17T00:00:00.000Z",
         updatedAt: "2026-12-17T00:00:00.000Z",
-        // Optional fields intentionally omitted (address, contactNumber, whatsappNumber, clinicInfo, extendedHoursNote, minAdvanceInr, dailyCapacity)
+        // Optional fields intentionally omitted
         appointments: [
           {
             id: "appt-opt",
@@ -195,7 +191,7 @@ test("Firestore-to-D1 Migrator: preservation of missing optional fields as null 
             bookingRef: "CQ-OPT-1",
             createdAt: "2026-12-17T00:00:00.000Z",
             updatedAt: "2026-12-17T00:00:00.000Z"
-            // Optional fields intentionally omitted (villageOrTown, paymentReference, overrideReason)
+            // Optional fields intentionally omitted
           }
         ]
       }
@@ -208,8 +204,8 @@ test("Firestore-to-D1 Migrator: preservation of missing optional fields as null 
   assert.equal(report.rejectedRecords.length, 0);
   assert.ok(report.totalMigratedRecords >= 1);
 
-  // Verify missing optional fields remained null / absent without fabricated defaults
-  const clinicRow = await d1.prepare("SELECT address, contact_number, whatsapp_number, clinic_info, extended_hours_note, min_advance_inr, daily_capacity FROM clinics WHERE id = 'clinic-opt'").first();
+  // Verify missing optional fields remained null in D1 rows
+  const clinicRow = await d1.prepare("SELECT address, contact_number, whatsapp_number, clinic_info, extended_hours_note, min_advance_inr, daily_capacity, theme_id, active FROM clinics WHERE id = 'clinic-opt'").first();
   assert.equal(clinicRow.address, null);
   assert.equal(clinicRow.contact_number, null);
   assert.equal(clinicRow.whatsapp_number, null);
@@ -217,9 +213,14 @@ test("Firestore-to-D1 Migrator: preservation of missing optional fields as null 
   assert.equal(clinicRow.extended_hours_note, null);
   assert.equal(clinicRow.min_advance_inr, null);
   assert.equal(clinicRow.daily_capacity, null);
+  assert.equal(clinicRow.theme_id, null);
+  assert.equal(clinicRow.active, null);
 
-  const apptRow = await d1.prepare("SELECT village_or_town, payment_reference, override_reason FROM appointments WHERE id = 'appt-opt'").first();
+  const apptRow = await d1.prepare("SELECT village_or_town, payment_reference, override_reason, queue_status, payment_status, booking_source FROM appointments WHERE id = 'appt-opt'").first();
   assert.equal(apptRow.village_or_town, null);
   assert.equal(apptRow.payment_reference, null);
   assert.equal(apptRow.override_reason, null);
+  assert.equal(apptRow.queue_status, null);
+  assert.equal(apptRow.payment_status, null);
+  assert.equal(apptRow.booking_source, null);
 });

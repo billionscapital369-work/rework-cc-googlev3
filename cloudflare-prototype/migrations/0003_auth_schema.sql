@@ -8,11 +8,11 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS auth_users (
   uid TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL DEFAULT '',
-  salt TEXT NOT NULL DEFAULT '',
-  iterations INTEGER NOT NULL DEFAULT 100000,
-  role TEXT NOT NULL DEFAULT 'PATIENT' CHECK (role IN ('PATIENT', 'DOCTOR', 'RECEPTIONIST', 'ADMIN')),
-  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('PENDING_CLAIM', 'ACTIVE', 'DISABLED')),
+  password_hash TEXT,
+  salt TEXT,
+  iterations INTEGER,
+  role TEXT NOT NULL CHECK (role IN ('PATIENT', 'DOCTOR', 'RECEPTIONIST', 'ADMIN')),
+  status TEXT CHECK (status IN ('PENDING_CLAIM', 'ACTIVE', 'DISABLED')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   uid TEXT NOT NULL REFERENCES auth_users(uid) ON DELETE RESTRICT,
   token_hash TEXT NOT NULL UNIQUE,
   family_id TEXT NOT NULL,
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+  revoked INTEGER CHECK (revoked IN (0, 1)),
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
   uid TEXT NOT NULL REFERENCES auth_users(uid) ON DELETE RESTRICT,
   token_hash TEXT NOT NULL UNIQUE,
   expires_at TEXT NOT NULL,
-  used INTEGER NOT NULL DEFAULT 0 CHECK (used IN (0, 1)),
+  used INTEGER CHECK (used IN (0, 1)),
   created_at TEXT NOT NULL
 );
 
@@ -42,15 +42,15 @@ CREATE TABLE IF NOT EXISTS account_claim_tokens (
   email TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   expires_at TEXT NOT NULL,
-  claimed INTEGER NOT NULL DEFAULT 0 CHECK (claimed IN (0, 1)),
+  claimed INTEGER CHECK (claimed IN (0, 1)),
   created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS login_throttling (
   identifier TEXT PRIMARY KEY, -- email or ip
-  failed_attempts INTEGER NOT NULL DEFAULT 0,
-  lockout_until TEXT NOT NULL DEFAULT '',
-  last_failed_at TEXT NOT NULL DEFAULT ''
+  failed_attempts INTEGER,
+  lockout_until TEXT,
+  last_failed_at TEXT
 );
 
 -- Indexes for auth lookups
