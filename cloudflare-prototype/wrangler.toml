@@ -1,0 +1,31 @@
+# ==============================================================================
+# ClinicQueue — Phase 2 Isolated Prototype Configuration ONLY
+# DO NOT DEPLOY in Phase 2. Placeholder bindings only; no live D1/DO created.
+# Master Licence Control (clinicqueue-license-api / svanam-clinicqueue-control)
+# remains strictly external and unmodified.
+# ==============================================================================
+
+name = "clinicqueue-phase2-prototype"
+main = "src/clinic-queue-room.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+RUNTIME_MODE = "CLOUDFLARE_PROTOTYPE"
+ALLOW_LOCAL_FALLBACK = "false"
+MASTER_LICENSE_API_URL = "https://clinicqueue-license-api.billionscapital369.workers.dev"
+
+# Prototype placeholder bindings (no live resources provisioned in Phase 2)
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "clinicqueue-prototype-db"
+# database_id = "<PROVISION_IN_CUTOVER_ONLY>"
+# migrations_dir = "migrations"
+#
+# [[durable_objects.bindings]]
+# name = "CLINIC_QUEUE_ROOM"
+# class_name = "ClinicQueueRoom"
+#
+# [[migrations]]
+# tag = "v1"
+# new_sqlite_classes = ["ClinicQueueRoom"]
