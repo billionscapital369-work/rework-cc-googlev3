@@ -214,3 +214,32 @@ Before implementing replacement notifications, establish which clients register 
 - **Patient push tokens:** no direct migration approved. Keep tokens out of the general exporter until a replacement provider, secret-handling policy, consent behavior, and rotation/revocation lifecycle are specified.
 - The exporter inventory must include both collections and explicitly distinguish an empty collection from an unimplemented or intentionally excluded one.
 - No production Firestore data was queried or changed. No application, Worker, D1 schema, Durable Object, or production configuration was changed in this audit; this is a branch-only source/rules audit.
+
+### Campaign, voice-alert, audit, reassignment, and daily-closure audit (2026-12-18)
+
+#### Campaigns
+
+Firestore rules define `clinics/{clinicId}/campaigns/{campaignId}` as clinic-scoped, readable by staff/administrators, create-only, and immutable after creation. Required fields are `clinicId`, `campaignType`, `title`, `messageText`, `status`, `sentAt`, and `createdAt`; optional fields include target village and recipient count. The target D1 `campaigns` table has corresponding columns, including NOT NULL `sent_at` and `created_at`. The Worker has a campaigns POST route, but it generates a new ID and current timestamps for new Cloudflare campaigns; it is not a historical import path. The migrator only initializes a campaigns report category and has no campaign validator or insert loop. Historical migration must preserve the Firestore document ID and exact source timestamps/status; do not replay old campaigns through the POST route or regenerate IDs. The inspected repository path did not establish the complete Firebase campaign delivery writer/provider or whether all source fields have compatible representations.
+
+#### Voice-alert logs
+
+Firestore rules define `clinics/{clinicId}/voiceAlertLogs/{alertId}` as staff/admin-readable and create-only. Required fields include `clinicId`, `appointmentId`, `patientName`, `queueLabel`, `announcementText`, `deliveryStatus`, and `createdAt`; optional fields include doctor/patient contact, queue position/number, local audio and FCM dispatch flags, and `timestamp`. The D1 `voice_alert_logs` table has matching business fields, but requires `timestamp` NOT NULL even though the Firestore rule does not require it. The Firestore listener in `src/services/clinicRepository.ts` normalizes missing optional values for display (including a default announcement and delivery status); these display fallbacks must not become migrated source values. The Worker has a voice-alert creation route, but it creates new Cloudflare events rather than importing historical Firestore IDs/timestamps. The migrator has only a report category, with no validator or insert loop. Resolve the optional-source/required-target timestamp mismatch and establish delivery-status/FCM semantics before migration; do not invent historical timestamps or dispatch flags.
+
+#### Audit logs
+
+Firestore rules define `clinics/{clinicId}/auditLogs/{logId}` as readable by authorized clinic staff/admin and immutable after creation. Required fields include `clinicId`, `staffUids`, `actorUid`, `actorRole`, `action`, `targetId`, `details`, and `createdAt`; reassignment context fields are optional. D1 `audit_logs` stores the event identity, actor, action, target, details, reassignment context, and creation time, but has no `staff_uids` column. The Cloudflare Worker creates new audit records through its own helper. The migrator currently has no audit-log validation or insert implementation. A conversion must explicitly decide how source `staffUids` authorization/provenance is represented in the new authorization model, preserve the original audit ID and event timestamp, and reject unknown actor-role values rather than silently coercing them. Do not treat UI defaults such as `ADMIN` as source facts.
+
+#### Appointment reassignments
+
+The inspected Firestore rules and `src/services/clinicRepository.ts` did not establish a dedicated `appointmentReassignments` collection or subcollection. The Firestore audit-log contract permits optional from/to doctor, operating-date, and queue-label fields, which may preserve some reassignment history, but that does not prove a separate source record exists. D1 has an `appointment_reassignments` table with required appointment, from/to doctor/date/queue, reason, actor, request ID, and change time fields. These fields cannot safely be reconstructed from audit-log prose or appointment current state. The migrator initializes a reassignment report category but has no implementation. Keep this target unmapped until a real source path and field provenance are confirmed; if history exists only in audit logs, define an explicit one-to-one extraction contract and retain the original audit event.
+
+#### Daily register closures
+
+The inspected Firestore rules and `src/services/clinicRepository.ts` did not establish a source collection for daily register closures. D1 has `daily_register_closures`, and the Worker reads it for clinic state, but the inspected Worker code did not establish a historical Firestore source or a migration/import writer. Its foreign key to an audit-log record also means the closure and linked audit event must be reconciled together. The migrator has only a `dailyClosures` report category and no validation or insert implementation. Do not infer closures from appointment totals, payment rows, or audit prose. Keep this target unmapped until its source path, close-time semantics, totals, and audit linkage are evidenced.
+
+#### Migration decision
+
+- **Campaigns, voice-alert logs, audit logs:** source rules and D1 target tables exist, but migrator implementation is absent. Add strict source-ID-preserving converters, timestamp/enum checks, and populated/empty fixture tests after resolving the specific mismatches above.
+- **Appointment reassignments and daily closures:** target tables exist, but a corresponding Firestore source path has not been established. They must not be represented as empty or migrated from inferred data; exporter inventory must mark their provenance as unresolved.
+- The export report must distinguish source collection absent, source collection explicitly empty, and source/target implementation missing. A zero count alone is not proof of completeness.
+- No production Firestore data was queried or changed. No application, Worker, D1 schema, Durable Object, or production configuration was changed in this audit; this is a branch-only source/rules audit.
