@@ -43,6 +43,8 @@ const VALID_DOC_LOCATIONS = new Set([
 ]);
 const VALID_CONSULT_STATUSES = new Set(["NOT_STARTED", "IN_PROGRESS", "PAUSED", "FINISHED"]);
 const VALID_ACTOR_ROLES = new Set(["PATIENT", "DOCTOR", "RECEPTIONIST", "ADMIN"]);
+const VALID_AUTH_STATUSES = new Set(["PENDING_CLAIM", "ACTIVE", "DISABLED"]);
+const VALID_ACCOUNT_STATUSES = new Set(["PENDING_PASSWORD_SETUP", "ACTIVE", "DISABLED"]);
 const VALID_QUEUE_STATUSES = new Set(["WAITING", "IN_CONSULTATION", "COMPLETED", "ABSENT", "CANCELLED"]);
 const VALID_PAYMENT_STATUSES = new Set(["PENDING", "INITIATED", "VERIFIED", "NOT_RECEIVED", "REFUNDED", "REVERSED"]);
 const VALID_PAYMENT_METHODS = new Set(["NONE", "UPI", "CASH"]);
@@ -93,20 +95,27 @@ export class FirestoreD1Migrator {
       throw new Error(`USER_MISSING_UPDATED_AT:${uid}`);
     }
 
+    if (rawUser.status == null || !String(rawUser.status).trim()) {
+      report.missingFields.push({ entity: "authUser", id: uid, field: "status" });
+      throw new Error(`USER_MISSING_STATUS:${uid}`);
+    }
+    const statusRaw = String(rawUser.status).trim().toUpperCase();
+    if (!VALID_AUTH_STATUSES.has(statusRaw)) {
+      report.unknownEnums.push({ entity: "authUser", id: uid, field: "status", value: rawUser.status });
+      throw new Error(`UNKNOWN_USER_STATUS:${uid}:${rawUser.status}`);
+    }
+
+    let accountStatus = null;
+    if (rawUser.accountStatus != null && String(rawUser.accountStatus).trim()) {
+      const accountStatusRaw = String(rawUser.accountStatus).trim().toUpperCase();
+      if (!VALID_ACCOUNT_STATUSES.has(accountStatusRaw)) {
+        report.unknownEnums.push({ entity: "authUser", id: uid, field: "accountStatus", value: rawUser.accountStatus });
+        throw new Error(`UNKNOWN_USER_ACCOUNT_STATUS:${uid}:${rawUser.accountStatus}`);
+      }
+      accountStatus = accountStatusRaw;
+    }
+
     const hasPasswordHash = typeof rawUser.passwordHash === "string" && rawUser.passwordHash.trim().length > 0;
-    const explicitStatus = rawUser.status != null ? String(rawUser.status).trim().toUpperCase() : null;
-    const status =
-      explicitStatus === "DISABLED"
-        ? "DISABLED"
-        : hasPasswordHash || explicitStatus === "ACTIVE"
-          ? "ACTIVE"
-          : "PENDING_CLAIM";
-    const accountStatus =
-      status === "DISABLED"
-        ? "DISABLED"
-        : status === "ACTIVE"
-          ? "ACTIVE"
-          : "PENDING_PASSWORD_SETUP";
 
     return {
       uid,
@@ -117,7 +126,7 @@ export class FirestoreD1Migrator {
       salt: rawUser.salt != null ? String(rawUser.salt).trim() : null,
       iterations: rawUser.iterations != null ? Number(rawUser.iterations) : null,
       role: roleRaw,
-      status,
+      status: statusRaw,
       account_status: accountStatus,
       created_at: rawUser.createdAt.trim(),
       updated_at: rawUser.updatedAt.trim()
@@ -435,7 +444,7 @@ export class FirestoreD1Migrator {
       cancelled_at: appt.cancelledAt != null ? String(appt.cancelledAt).trim() : null,
       created_at: String(appt.createdAt).trim(),
       updated_at: String(appt.updatedAt).trim(),
-      do_seq: appt.doSeq != null ? Number(appt.doSeq) : 0
+      do_seq: appt.doSeq != null ? Number(appt.doSeq) : null
     };
   }
 
@@ -483,8 +492,31 @@ export class FirestoreD1Migrator {
       errors: []
     };
 
+    if (!firestoreData || typeof firestoreData !== "object") {
+      const err = new Error("INVALID_EXPORT_DATA: firestoreData must be an object");
+      report.errors.push({ entity: "export", error: err.message });
+      throw err;
+    }
+
+    const missingCollections = [];
+    if (!Array.isArray(firestoreData.platformAdmins)) {
+      missingCollections.push("platformAdmins");
+    }
+    if (!Array.isArray(firestoreData.authUsers) && !Array.isArray(firestoreData.users)) {
+      missingCollections.push("authUsers");
+    }
+    if (!Array.isArray(firestoreData.clinics)) {
+      missingCollections.push("clinics");
+    }
+
+    if (missingCollections.length > 0) {
+      const errMsg = `INCOMPLETE_EXPORT_MISSING_COLLECTIONS: ${missingCollections.join(", ")}`;
+      report.errors.push({ entity: "export", error: errMsg, missingCollections });
+      throw new Error(errMsg);
+    }
+
     // 1. Platform Admins
-    const platformAdmins = firestoreData.platformAdmins || [];
+    const platformAdmins = firestoreData.platformAdmins;
     report.categories.platformAdmins.sourceCount = platformAdmins.length;
     const seenPlatformAdminUids = new Set();
     for (const admin of platformAdmins) {
@@ -523,7 +555,7 @@ export class FirestoreD1Migrator {
     }
 
     // 2. Auth Users & Users Profile Table
-    const rawUsers = firestoreData.authUsers || firestoreData.users || [];
+    const rawUsers = firestoreData.authUsers || firestoreData.users;
     report.categories.authUsers.sourceCount = rawUsers.length;
     const seenEmails = new Map();
     const seenUserUids = new Set();
@@ -606,7 +638,7 @@ export class FirestoreD1Migrator {
     }
 
     // 3. Clinics & Clinic-Scoped Subcollections
-    const clinics = firestoreData.clinics || [];
+    const clinics = firestoreData.clinics;
     report.categories.clinics.sourceCount = clinics.length;
     const seenClinicIds = new Set();
 
