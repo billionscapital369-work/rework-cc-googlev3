@@ -1,0 +1,65 @@
+name: Cloudflare Migration Review
+
+on:
+  push:
+    branches:
+      - migration/export-pipeline-review
+    paths:
+      - "cloudflare-prototype/**"
+      - "docs/cloudflare/**"
+      - "firestore.rules"
+      - "src/services/clinicRepository.ts"
+      - ".github/workflows/cloudflare-migration-review.yml"
+  pull_request:
+    branches:
+      - migration/export-pipeline-review
+    paths:
+      - "cloudflare-prototype/**"
+      - "docs/cloudflare/**"
+      - "firestore.rules"
+      - "src/services/clinicRepository.ts"
+      - ".github/workflows/cloudflare-migration-review.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-migration-review-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prototype-tests:
+    name: Cloudflare prototype and migration regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout review branch
+        uses: actions/checkout@v4
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify migration test suite exists
+        run: |
+          test -f cloudflare-prototype/scripts/run-tests.mjs
+          test -f cloudflare-prototype/scripts/firestore-to-d1-migrator.js
+          test -d cloudflare-prototype/tests
+      - name: Run Cloudflare prototype tests
+        run: npm test --prefix cloudflare-prototype
+
+  migration-safety:
+    name: Verify migration remains non-deploying
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout review branch
+        uses: actions/checkout@v4
+      - name: Confirm prototype deployment bindings remain unprovisioned
+        shell: bash
+        run: |
+          if grep -Eq '^[[:space:]]*\[\[d1_databases\]\]|^[[:space:]]*\[\[durable_objects\.bindings\]\]' cloudflare-prototype/wrangler.toml; then
+            echo "::error::Prototype Wrangler config contains active Cloudflare resource bindings. Review and authorize provisioning separately."
+            exit 1
+          fi
+          echo "No active D1 or Durable Object bindings found; this workflow does not deploy or access production."
