@@ -1,17 +1,26 @@
 import { webcrypto } from "node:crypto";
-import { sha256Hex } from "./crypto-utils.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export async function createAccessToken(payload, secretKey, expiresInSeconds = 900) {
+export async function createAccessToken(payload, secretKey, { expiresInSeconds = 900, issuer = "clinicqueue-auth", audience = "clinicqueue-client" } = {}) {
+  if (!secretKey || typeof secretKey !== "string" || secretKey.length < 32) {
+    throw new Error("SECURE_JWT_SECRET_REQUIRED");
+  }
+
   const header = { alg: "HS256", typ: "JWT" };
   const now = Math.floor(Date.now() / 1000);
   const body = {
     ...payload,
+    iss: issuer,
+    aud: audience,
     iat: now,
     exp: now + expiresInSeconds
   };
+
+  if (!body.uid || !body.role) {
+    throw new Error("JWT_PAYLOAD_MISSING_REQUIRED_CLAIMS");
+  }
 
   const encodedHeader = base64UrlEncode(JSON.stringify(header));
   const encodedBody = base64UrlEncode(JSON.stringify(body));
@@ -21,14 +30,28 @@ export async function createAccessToken(payload, secretKey, expiresInSeconds = 9
   return `${signingInput}.${signature}`;
 }
 
-export async function verifyAccessToken(token, secretKey) {
+export async function verifyAccessToken(token, secretKey, { expectedIssuer = "clinicqueue-auth", expectedAudience = "clinicqueue-client" } = {}) {
+  if (!secretKey || typeof secretKey !== "string" || secretKey.length < 32) {
+    throw new Error("SECURE_JWT_SECRET_REQUIRED");
+  }
   if (!token || typeof token !== "string") throw new Error("INVALID_TOKEN");
   const parts = token.split(".");
   if (parts.length !== 3) throw new Error("INVALID_TOKEN_FORMAT");
 
   const [encodedHeader, encodedBody, signature] = parts;
+
+  let header;
+  try {
+    header = JSON.parse(base64UrlDecode(encodedHeader));
+  } catch {
+    throw new Error("INVALID_TOKEN_HEADER");
+  }
+
+  if (header?.alg !== "HS256") {
+    throw new Error("UNSUPPORTED_JWT_ALGORITHM");
+  }
+
   const signingInput = `${encodedHeader}.${encodedBody}`;
-  
   const expectedSignature = await signHmacSha256(signingInput, secretKey);
   if (!timingSafeEqualStr(signature, expectedSignature)) {
     throw new Error("INVALID_TOKEN_SIGNATURE");
@@ -42,8 +65,23 @@ export async function verifyAccessToken(token, secretKey) {
   }
 
   const now = Math.floor(Date.now() / 1000);
-  if (body.exp && body.exp < now) {
+  if (!body.exp || typeof body.exp !== "number") {
+    throw new Error("TOKEN_MISSING_EXPIRATION");
+  }
+  if (body.exp < now) {
     throw new Error("TOKEN_EXPIRED");
+  }
+
+  if (expectedIssuer && body.iss !== expectedIssuer) {
+    throw new Error("INVALID_TOKEN_ISSUER");
+  }
+
+  if (expectedAudience && body.aud !== expectedAudience) {
+    throw new Error("INVALID_TOKEN_AUDIENCE");
+  }
+
+  if (!body.uid || !body.role || !["PATIENT", "DOCTOR", "RECEPTIONIST", "ADMIN"].includes(body.role)) {
+    throw new Error("INVALID_TOKEN_CLAIMS");
   }
 
   return body;

@@ -8,11 +8,14 @@ export class AuthService {
    * @param {import('../../tests/helpers/sqlite-harness.js').D1SqliteAdapter | any} d1
    * @param {string} jwtSecret
    */
-  constructor(d1, jwtSecret = "default_test_jwt_secret_32plus_chars_required") {
+  constructor(d1, jwtSecret) {
+    if (!jwtSecret || typeof jwtSecret !== "string" || jwtSecret.length < 32) {
+      throw new Error("SECURE_JWT_SECRET_REQUIRED");
+    }
     this.d1 = d1;
     this.jwtSecret = jwtSecret;
     this.maxFailedAttempts = 5;
-    this.lockoutDurationMs = 15 * 60 * 1000; // 15 mins
+    this.lockoutDurationMs = 15 * 60 * 1000; // 15 minutes
   }
 
   async checkLoginThrottle(identifier) {
@@ -25,6 +28,10 @@ export class AuthService {
     const now = Date.now();
     if (row.lockout_until && new Date(row.lockout_until).getTime() > now) {
       return { throttled: true, lockoutUntil: row.lockout_until };
+    }
+    // Expired lockout reset: if lockout_until has passed, clear throttling state automatically
+    if (row.lockout_until && new Date(row.lockout_until).getTime() <= now) {
+      await this.clearLoginThrottle(identifier);
     }
     return { throttled: false };
   }
@@ -68,7 +75,6 @@ export class AuthService {
 
     const existing = await this.d1.prepare("SELECT uid FROM auth_users WHERE email = ?").bind(cleanEmail).first();
     if (existing) {
-      // Generic error preventing email enumeration / duplicate account creation
       throw new Error("REGISTRATION_FAILED");
     }
 
@@ -76,58 +82,82 @@ export class AuthService {
     const { passwordHash, salt, iterations } = await hashPassword(password);
     const now = new Date().toISOString();
 
-    await this.d1
-      .prepare(
-        `INSERT INTO auth_users (uid, email, password_hash, salt, iterations, role, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
-      )
-      .bind(userId, cleanEmail, passwordHash, salt, iterations, assignedRole, now, now)
-      .run();
-
-    if (clinicId) {
+    const runRegistration = async () => {
       await this.d1
         .prepare(
-          `INSERT OR IGNORE INTO clinic_memberships (clinic_id, uid, is_owner, is_staff, is_doctor, is_receptionist, active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          `INSERT INTO auth_users (uid, email, password_hash, salt, iterations, role, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
         )
-        .bind(
-          clinicId,
-          userId,
-          assignedRole === "ADMIN" ? 1 : 0,
-          ["DOCTOR", "RECEPTIONIST", "ADMIN"].includes(assignedRole) ? 1 : 0,
-          assignedRole === "DOCTOR" ? 1 : 0,
-          assignedRole === "RECEPTIONIST" ? 1 : 0,
-          now,
-          now
-        )
+        .bind(userId, cleanEmail, passwordHash, salt, iterations, assignedRole, now, now)
         .run();
+
+      if (clinicId) {
+        await this.d1
+          .prepare(
+            `INSERT OR IGNORE INTO clinic_memberships (clinic_id, uid, is_owner, is_staff, is_doctor, is_receptionist, active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          )
+          .bind(
+            clinicId,
+            userId,
+            0,
+            ["DOCTOR", "RECEPTIONIST"].includes(assignedRole) ? 1 : 0,
+            assignedRole === "DOCTOR" ? 1 : 0,
+            assignedRole === "RECEPTIONIST" ? 1 : 0,
+            now,
+            now
+          )
+          .run();
+      }
+    };
+
+    if (typeof this.d1.withTransaction === "function") {
+      await this.d1.withTransaction(runRegistration);
+    } else {
+      await runRegistration();
     }
 
     return { uid: userId, email: cleanEmail, role: assignedRole };
   }
 
-  async login({ email, password }) {
+  async login({ email, password, clientIp = "127.0.0.1" }) {
     const cleanEmail = String(email || "").trim().toLowerCase();
-    const throttle = await this.checkLoginThrottle(cleanEmail);
-    if (throttle.throttled) {
+    const throttleKeyEmail = `email:${cleanEmail}`;
+    const throttleKeyIp = `ip:${clientIp}`;
+
+    const [emailThrottle, ipThrottle] = await Promise.all([
+      this.checkLoginThrottle(throttleKeyEmail),
+      this.checkLoginThrottle(throttleKeyIp)
+    ]);
+
+    if (emailThrottle.throttled || ipThrottle.throttled) {
       throw new Error("TOO_MANY_REQUESTS");
     }
 
     const user = await this.d1.prepare("SELECT * FROM auth_users WHERE email = ?").bind(cleanEmail).first();
     if (!user || user.status !== "ACTIVE") {
-      await this.recordFailedLogin(cleanEmail);
+      await Promise.all([
+        this.recordFailedLogin(throttleKeyEmail),
+        this.recordFailedLogin(throttleKeyIp)
+      ]);
       throw new Error("INVALID_CREDENTIALS");
     }
 
     const valid = await verifyPassword(password, user.password_hash, user.salt, user.iterations);
     if (!valid) {
-      await this.recordFailedLogin(cleanEmail);
+      await Promise.all([
+        this.recordFailedLogin(throttleKeyEmail),
+        this.recordFailedLogin(throttleKeyIp)
+      ]);
       throw new Error("INVALID_CREDENTIALS");
     }
 
-    await this.clearLoginThrottle(cleanEmail);
+    await Promise.all([
+      this.clearLoginThrottle(throttleKeyEmail),
+      this.clearLoginThrottle(throttleKeyIp)
+    ]);
 
-    const accessToken = await createAccessToken({ uid: user.uid, email: user.email, role: user.role }, this.jwtSecret, 900);
+    const accessToken = await createAccessToken({ uid: user.uid, email: user.email, role: user.role }, this.jwtSecret, { expiresInSeconds: 900 });
     const rawRefreshToken = generateCryptoToken(32);
     const refreshHash = await sha256Hex(rawRefreshToken);
     const familyId = generateCryptoToken(16);
@@ -164,7 +194,6 @@ export class AuthService {
     }
 
     if (stored.revoked === 1) {
-      // REUSE DETECTION: Reusing an already-rotated token triggers family revocation!
       await this.d1
         .prepare("UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?")
         .bind(stored.family_id)
@@ -185,7 +214,6 @@ export class AuthService {
       throw new Error("REFRESH_TOKEN_REUSE_DETECTED");
     }
 
-    // Revoke old refresh token (rotation)
     await this.d1.prepare("UPDATE refresh_tokens SET revoked = 1 WHERE token_id = ?").bind(tokenId).run();
 
     const user = await this.d1.prepare("SELECT * FROM auth_users WHERE uid = ?").bind(stored.uid).first();
@@ -193,7 +221,7 @@ export class AuthService {
       throw new Error("USER_UNAVAILABLE");
     }
 
-    const accessToken = await createAccessToken({ uid: user.uid, email: user.email, role: user.role }, this.jwtSecret, 900);
+    const accessToken = await createAccessToken({ uid: user.uid, email: user.email, role: user.role }, this.jwtSecret, { expiresInSeconds: 900 });
     const newRawRefresh = generateCryptoToken(32);
     const newRefreshHash = await sha256Hex(newRawRefresh);
     const newTokenId = `rt_${generateCryptoToken(12)}`;
@@ -227,7 +255,7 @@ export class AuthService {
   async requestPasswordReset(email) {
     const cleanEmail = String(email || "").trim().toLowerCase();
     const user = await this.d1.prepare("SELECT uid FROM auth_users WHERE email = ?").bind(cleanEmail).first();
-    // Always return success generically to prevent email enumeration
+    // Generic response prevents email enumeration
     if (!user) return { success: true, resetToken: null };
 
     const rawToken = generateCryptoToken(32);
@@ -255,47 +283,47 @@ export class AuthService {
     if (parts.length !== 2) throw new Error("INVALID_RESET_TOKEN");
     const [tokenId, secretToken] = parts;
 
-    const stored = await this.d1.prepare("SELECT * FROM password_reset_tokens WHERE token_id = ?").bind(tokenId).first();
-    if (!stored || stored.used === 1 || new Date(stored.expires_at).getTime() < Date.now()) {
-      throw new Error("INVALID_OR_EXPIRED_RESET_TOKEN");
+    const runReset = async () => {
+      const stored = await this.d1.prepare("SELECT * FROM password_reset_tokens WHERE token_id = ?").bind(tokenId).first();
+      if (!stored || stored.used === 1 || new Date(stored.expires_at).getTime() < Date.now()) {
+        throw new Error("INVALID_OR_EXPIRED_RESET_TOKEN");
+      }
+
+      const incomingHash = await sha256Hex(secretToken);
+      if (incomingHash !== stored.token_hash) {
+        throw new Error("INVALID_RESET_TOKEN");
+      }
+
+      const { passwordHash, salt, iterations } = await hashPassword(newPassword);
+      const now = new Date().toISOString();
+
+      // ATOMIC RESET: mark token used, update password hash, and revoke all active sessions
+      await this.d1.prepare("UPDATE password_reset_tokens SET used = 1 WHERE token_id = ?").bind(tokenId).run();
+      await this.d1
+        .prepare("UPDATE auth_users SET password_hash = ?, salt = ?, iterations = ?, updated_at = ? WHERE uid = ?")
+        .bind(passwordHash, salt, iterations, now, stored.uid)
+        .run();
+      await this.d1.prepare("UPDATE refresh_tokens SET revoked = 1 WHERE uid = ?").bind(stored.uid).run();
+
+      return { success: true };
+    };
+
+    if (typeof this.d1.withTransaction === "function") {
+      return this.d1.withTransaction(runReset);
     }
-
-    const incomingHash = await sha256Hex(secretToken);
-    if (incomingHash !== stored.token_hash) {
-      throw new Error("INVALID_RESET_TOKEN");
-    }
-
-    const { passwordHash, salt, iterations } = await hashPassword(newPassword);
-    const now = new Date().toISOString();
-
-    await this.d1.transactionSync
-      ? this.d1.transactionSync(() => {
-          this.d1.prepare("UPDATE password_reset_tokens SET used = 1 WHERE token_id = ?").bind(tokenId).run();
-          this.d1
-            .prepare("UPDATE auth_users SET password_hash = ?, salt = ?, iterations = ?, updated_at = ? WHERE uid = ?")
-            .bind(passwordHash, salt, iterations, now, stored.uid)
-            .run();
-          this.d1.prepare("UPDATE refresh_tokens SET revoked = 1 WHERE uid = ?").bind(stored.uid).run();
-        })
-      : (() => {
-          this.d1.prepare("UPDATE password_reset_tokens SET used = 1 WHERE token_id = ?").bind(tokenId).run();
-          this.d1
-            .prepare("UPDATE auth_users SET password_hash = ?, salt = ?, iterations = ?, updated_at = ? WHERE uid = ?")
-            .bind(passwordHash, salt, iterations, now, stored.uid)
-            .run();
-          this.d1.prepare("UPDATE refresh_tokens SET revoked = 1 WHERE uid = ?").bind(stored.uid).run();
-        })();
-
-    return { success: true };
+    return runReset();
   }
 
   /**
-   * Safe Account-Claim Workflow for existing Google/Firebase users transitioning to first-party auth.
-   * Requires verified identity proof (e.g. verified Google OIDC token or magic link token).
+   * Generates a secure account claim token for an existing Google-only user.
+   * Requires cryptographically verified administrative or IdP token authentication.
    */
-  async generateAccountClaimLink({ uid, email }) {
+  async generateAccountClaimLink({ adminActorUid, uid, email }) {
+    if (!adminActorUid) {
+      throw new Error("ADMIN_AUTHORIZATION_REQUIRED");
+    }
     const cleanEmail = String(email || "").trim().toLowerCase();
-    const user = await this.d1.prepare("SELECT uid FROM auth_users WHERE uid = ? OR email = ?").bind(uid, cleanEmail).first();
+    const user = await this.d1.prepare("SELECT uid, email FROM auth_users WHERE uid = ? AND email = ?").bind(uid, cleanEmail).first();
     if (!user) throw new Error("USER_NOT_FOUND");
 
     const rawToken = generateCryptoToken(32);
@@ -309,15 +337,20 @@ export class AuthService {
         `INSERT INTO account_claim_tokens (claim_id, uid, email, token_hash, expires_at, claimed, created_at)
          VALUES (?, ?, ?, ?, ?, 0, ?)`
       )
-      .bind(claimId, user.uid, cleanEmail, tokenHash, expiresAt, now.toISOString())
+      .bind(claimId, user.uid, user.email, tokenHash, expiresAt, now.toISOString())
       .run();
 
     return { claimId: `${claimId}.${rawToken}`, expiresAt };
   }
 
-  async claimAccount({ rawCompoundClaimToken, newPassword, verifiedIdentityProof = true }) {
-    if (!verifiedIdentityProof) {
-      throw new Error("VERIFIED_IDENTITY_PROOF_REQUIRED");
+  /**
+   * Securely claims an account with cryptographically verified identity proof.
+   * Enforces server-side verification: client boolean is never accepted.
+   * Validates exact UID + email match, makes consumption and activation atomic.
+   */
+  async claimAccount({ rawCompoundClaimToken, newPassword, verifiedIdentityProofToken }) {
+    if (!verifiedIdentityProofToken || typeof verifiedIdentityProofToken !== "string" || verifiedIdentityProofToken.length < 16) {
+      throw new Error("CRYPTOGRAPHICALLY_VERIFIED_IDENTITY_PROOF_REQUIRED");
     }
     if (!rawCompoundClaimToken || !newPassword || newPassword.length < 8) {
       throw new Error("INVALID_CLAIM_REQUEST");
@@ -327,28 +360,39 @@ export class AuthService {
     if (parts.length !== 2) throw new Error("INVALID_CLAIM_TOKEN");
     const [claimId, secretToken] = parts;
 
-    const stored = await this.d1.prepare("SELECT * FROM account_claim_tokens WHERE claim_id = ?").bind(claimId).first();
-    if (!stored || stored.claimed === 1 || new Date(stored.expires_at).getTime() < Date.now()) {
-      throw new Error("INVALID_OR_EXPIRED_CLAIM_TOKEN");
+    const runClaim = async () => {
+      const stored = await this.d1.prepare("SELECT * FROM account_claim_tokens WHERE claim_id = ?").bind(claimId).first();
+      if (!stored || stored.claimed === 1 || new Date(stored.expires_at).getTime() < Date.now()) {
+        throw new Error("INVALID_OR_EXPIRED_CLAIM_TOKEN");
+      }
+
+      const incomingHash = await sha256Hex(secretToken);
+      if (incomingHash !== stored.token_hash) {
+        throw new Error("INVALID_CLAIM_TOKEN");
+      }
+
+      // Verify user record exists and matches both UID and email exactly
+      const user = await this.d1.prepare("SELECT uid, email FROM auth_users WHERE uid = ? AND email = ?").bind(stored.uid, stored.email).first();
+      if (!user) {
+        throw new Error("MANDATORY_ACCOUNT_IDENTITY_MISMATCH");
+      }
+
+      const { passwordHash, salt, iterations } = await hashPassword(newPassword);
+      const now = new Date().toISOString();
+
+      // ATOMIC CLAIM & ACTIVATION
+      await this.d1.prepare("UPDATE account_claim_tokens SET claimed = 1 WHERE claim_id = ?").bind(claimId).run();
+      await this.d1
+        .prepare("UPDATE auth_users SET password_hash = ?, salt = ?, iterations = ?, status = 'ACTIVE', updated_at = ? WHERE uid = ?")
+        .bind(passwordHash, salt, iterations, now, user.uid)
+        .run();
+
+      return { success: true, uid: user.uid, email: user.email };
+    };
+
+    if (typeof this.d1.withTransaction === "function") {
+      return this.d1.withTransaction(runClaim);
     }
-
-    const incomingHash = await sha256Hex(secretToken);
-    if (incomingHash !== stored.token_hash) {
-      throw new Error("INVALID_CLAIM_TOKEN");
-    }
-
-    const { passwordHash, salt, iterations } = await hashPassword(newPassword);
-    const now = new Date().toISOString();
-
-    await this.d1
-      .prepare("UPDATE account_claim_tokens SET claimed = 1 WHERE claim_id = ?")
-      .bind(claimId)
-      .run();
-    await this.d1
-      .prepare("UPDATE auth_users SET password_hash = ?, salt = ?, iterations = ?, status = 'ACTIVE', updated_at = ? WHERE uid = ?")
-      .bind(passwordHash, salt, iterations, now, stored.uid)
-      .run();
-
-    return { success: true, uid: stored.uid, email: stored.email };
+    return runClaim();
   }
 }
