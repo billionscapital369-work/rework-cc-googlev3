@@ -147,3 +147,43 @@ The same function constructs the document ID and stores `doctorId` from `doctor.
 In the inspected `src/services/clinicRepository.ts`, the Firestore branch subscribes to and reads `clinics/{clinicId}/availability`, but no write function for that collection was found. Repository code search for the collection path and likely save-function names also returned no matches. This is not proof that no historical documents exist or that no writer exists elsewhere (for example, in another module or an older app version). The Firestore rules define a create/update contract with both timestamps, while the current read mapping omits timestamps. Treat this collection as a required export inventory target, but keep its write provenance and historical timestamp completeness unresolved until the full repository/history and production data inventory are checked.
 
 **Decision:** availability remains blocked for migration. The doctor-specific first-create path is demonstrably inconsistent with current rules; clinic-wide legacy availability has no verified writer in the inspected repository path. No source code, Firebase data, or production configuration was changed in this audit.
+
+### Queue counter and booking-idempotency audit (2026-12-18)
+
+#### Firestore source contract
+
+The Firestore rules define two separate clinic subcollections:
+
+- `clinics/{clinicId}/queueCounters/{dateKey}`: exactly one document key per clinic/date. Required fields are `clinicId`, `dateKey`, `lastQueueNumber`, `lastAppointmentId`, and `updatedAt`. Creation requires queue number 1 and an appointment created in the same atomic write; updates must increment the previous queue number by exactly one, change the last appointment ID, and bind the counter to that appointment through `getAfter()`. Deletion is denied.
+- `clinics/{clinicId}/idempotency/{idempotencyKey}`: required fields are `clinicId`, `dateKey`, `appointmentId`, `queueNumber`, `bookedByUid`, and `createdAt`. Creation must be atomic with the matching appointment. Updates and deletes are denied. Reads are limited to the booking user, clinic staff, or an administrator; collection listing is denied.
+
+The rules therefore establish immutable booking-idempotency records and a date-keyed, clinic-scoped counter with strict appointment cross-document consistency. They do not prove that documents exist for every date or clinic.
+
+#### Application write-path evidence and unresolved provenance
+
+The inspected `src/services/clinicRepository.ts` contains local-sandbox idempotency checks, but no references to either Firestore subcollection. Its online and walk-in production paths call `CLINIC_API_URL/v1/bookings/online` and `/v1/bookings/walk-in` rather than writing these Firestore documents directly. The backend implementation behind `CLINIC_API_URL` is not established by this source inspection. Consequently, the repository does not yet establish which deployed service writes the Firestore counter/idempotency documents, whether all booking paths do so, or whether legacy documents exist.
+
+The rules set `allow list: if false` for both subcollections. A normal client-side collection listing is therefore not a valid inventory method; a privileged, read-only export mechanism is required to enumerate them. Do not infer that the collections are empty from client listing failures or from the absence of direct client writes in this repository.
+
+#### Cloudflare target comparison
+
+The D1 schema has candidate tables:
+
+- `queue_counters`: keyed by `(clinic_id, counter_id)`, with `doctor_id`, `date_key`, `last_queue_number`, `total_issued_count`, `last_appointment_id`, and `updated_at`.
+- `booking_idempotency`: keyed by `(clinic_id, idempotency_key)`, with `date_key`, `doctor_id`, `appointment_id`, `queue_number`, optional label/reference, `booked_by_uid`, and `created_at`.
+
+The Durable Object currently maintains its own transactional `do_queue_counters` and `do_idempotency` state. Booking creates appointment, counter and idempotency rows inside `transactionSync()`, then places their projection in the durable outbox for D1. The Durable Object's counter model has separate per-doctor sequence counters and a clinic-capacity counter. This is not a direct structural match for the Firestore rule's single `{dateKey}` counter document. The D1 schema can represent multiple counter identities, but that flexibility does not prove how historical Firestore counter state should be translated.
+
+The Durable Object idempotency model also includes `request_type`, `doctor_id`, `queue_label`, and `booking_ref`, and its online/walk-in/reassignment key-generation behavior is implemented independently. Preserve the original Firestore document ID and fields in the export; do not regenerate historical keys or infer missing metadata from appointments without a separately approved deterministic mapping.
+
+#### Migration decision
+
+Queue counters and idempotency remain **unmapped for production migration** until all of the following are verified:
+
+1. Identify the deployed Firebase booking backend and inspect its actual transaction/batch writes, including online, walk-in, retries, cancellation, and any legacy paths.
+2. Use a privileged read-only export to enumerate both subcollections and capture explicit empty arrays per clinic, without weakening Firestore rules.
+3. Reconcile each counter against its date and referenced appointment, and each idempotency record against its appointment, booking user, date, queue number, and stored key.
+4. Define and test a deterministic conversion from the single Firestore date counter to the Durable Object's per-doctor counters plus clinic-capacity state. Do not copy one clinic-wide number into every doctor counter.
+5. Define collision and historical-key compatibility behavior for Firestore idempotency records before importing them into `booking_idempotency` and `do_idempotency`.
+
+No production Firestore data was queried or changed. No application, Worker, D1 schema, or Durable Object code was modified in this audit; this is a branch-only documentation update.
