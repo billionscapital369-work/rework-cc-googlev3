@@ -18,7 +18,7 @@ export async function createAccessToken(payload, secretKey, { expiresInSeconds =
     exp: now + expiresInSeconds
   };
 
-  if (!body.uid || !body.role) {
+  if ((!body.uid && !body.sub) || !body.role) {
     throw new Error("JWT_PAYLOAD_MISSING_REQUIRED_CLAIMS");
   }
 
@@ -80,7 +80,7 @@ export async function verifyAccessToken(token, secretKey, { expectedIssuer = "cl
     throw new Error("INVALID_TOKEN_AUDIENCE");
   }
 
-  if (!body.uid || !body.role || !["PATIENT", "DOCTOR", "RECEPTIONIST", "ADMIN"].includes(body.role)) {
+  if ((!body.uid && !body.sub) || !body.role || !["PATIENT", "DOCTOR", "RECEPTIONIST", "ADMIN"].includes(body.role)) {
     throw new Error("INVALID_TOKEN_CLAIMS");
   }
 
