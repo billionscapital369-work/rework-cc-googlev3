@@ -1,0 +1,1188 @@
+# MASTER PROJECT PROMPT — DOCTOR APPOINTMENT PLATFORM
+## Complete Android Apps + Patient PWA + Cloud Backend + Unified Live Queue
+
+You are acting as a **senior healthcare software architect, full-stack engineer, Android engineer, backend engineer, database architect, QA lead and security reviewer**.
+
+I want you to take responsibility for analysing, correcting, completing and stabilising my existing **DOCTOR APPOINTMENT** platform.
+
+This is an existing project with source code, previous development work, deployment configuration and partially implemented functionality. I do not want another superficial redesign, a disconnected prototype, or a fresh collection of screens that only look functional.
+
+I want one dependable, production-ready appointment and clinic queue management system in which the Android applications, patient PWA and backend all work together using the same database and business rules.
+
+**Most important instruction: Do not assume that previous requested changes were successfully implemented. Inspect the actual current source code, backend, database schema, deployment configuration and application workflows. Verify everything independently before deciding what needs to be fixed.**
+
+---
+
+# 1. Project objectives
+
+Build and maintain one integrated doctor appointment and clinic management platform with the following interfaces:
+
+1. Patient-facing Progressive Web App (PWA).
+2. Doctor Android application.
+3. Receptionist Android application.
+4. Hospital / clinic administrator functionality.
+5. Shared cloud backend and database.
+6. Real-time or near-real-time synchronisation across all interfaces.
+
+All interfaces must work with the same clinic, doctor, appointment, availability, payment-record and queue information.
+
+A patient must not see a different queue number or consultation status from the doctor or receptionist.
+
+A receptionist must not accidentally create another queue number for an online booking.
+
+A doctor must not see patients as waiting or active after their consultations have been completed.
+
+The system must use actual saved information rather than local demonstration data when operating in production.
+
+## Primary business objective
+
+Make booking and clinic operations extremely simple for Indian patients, including people from villages and smaller towns who may not be comfortable with complicated applications.
+
+The patient should be able to select a clinic, doctor and appointment date, enter their details, make the clinic's required advance payment using its normal UPI QR code, confirm the booking, receive their queue number and appointment QR code, and check the live queue.
+
+The doctor and receptionist should see the same booking and queue information.
+
+---
+
+# 2. First task: conduct a complete technical audit
+
+Before changing any code, inspect the entire existing project.
+
+Do not immediately start generating replacement files.
+
+First understand the actual architecture and identify which parts are implemented, partially implemented, missing, disconnected, duplicated or broken.
+
+Inspect at least:
+
+- Entire repository folder structure.
+- README and project documentation.
+- Android application modules and Gradle configuration.
+- Android domain models and queue calculation logic.
+- Android repositories, ViewModels and state management.
+- Doctor dashboard.
+- Receptionist dashboard.
+- Patient booking screens.
+- Administrator screens.
+- QR code generation and scanning.
+- Payment-related functionality.
+- PWA HTML, JavaScript, CSS, manifest and service worker.
+- Cloudflare Worker API routes.
+- Cloudflare D1 database schema and migrations.
+- Authentication and role permissions.
+- Queue creation and queue numbering.
+- Doctor availability and future schedules.
+- Consultation start, pause, resume and completion.
+- Online booking and walk-in booking.
+- API synchronisation and polling.
+- Deployment workflows.
+- Environment variables, secrets and configuration.
+- Automated tests and their actual coverage.
+
+Inspect every relevant file rather than relying only on the README.
+
+## Important architecture discrepancy to investigate
+
+The available project documentation describes a demonstration-stage Android application with a repository abstraction. However, the repository also contains a Cloudflare Worker backend and a PWA with API-related functionality.
+
+Determine the actual current state:
+
+- Is the Android application still using only a local/demo repository?
+- Is a Cloudflare-backed Android repository implemented?
+- Is the PWA connected to the same backend?
+- Are Android and PWA using the same hospital and doctor IDs?
+- Do all applications use the same queue records?
+- Are some screens still using local or hardcoded demonstration information?
+- Are there different versions of the same business logic in Android, PWA and backend?
+- Which backend branch is deployed to production?
+- Which code branch triggers each deployment?
+- Does the deployed database have all required migrations?
+
+Do not assume the answers.
+
+Produce a concise technical audit with these classifications:
+
+| Classification | Meaning |
+|---|---|
+| Working and verified | Source and tests or runtime evidence support the functionality |
+| Implemented but unverified | Code exists, but correct end-to-end behaviour has not been established |
+| Partially implemented | Some functionality exists, but important parts are missing |
+| Broken | Existing implementation does not work correctly |
+| Missing | Required functionality is absent |
+| Deployment mismatch | Source and deployed version/configuration do not match |
+
+Identify the exact files and backend routes responsible for each issue.
+
+Do not mark a feature as working merely because a button or screen exists.
+
+---
+
+# 3. Required architecture
+
+Design and maintain a single coherent architecture.
+
+## Patient PWA
+
+The PWA must be a real patient booking and live queue application.
+
+It must use the production API and must not rely on fake appointments, simulated queue numbers or hardcoded doctor availability.
+
+## Android applications
+
+The doctor and receptionist applications must use the same cloud data and business rules as the PWA.
+
+Do not retain a disconnected demo repository in production.
+
+If a demo mode is needed for development, keep it clearly separated from production and prevent accidental use of demo data in live operation.
+
+## Backend
+
+Use the existing backend architecture where it is sound. Inspect before replacing technologies or creating another backend.
+
+The existing project contains Cloudflare Worker and D1-related code. Evaluate whether it is appropriate to retain and complete this architecture.
+
+If using Cloudflare:
+
+- Cloudflare Workers should provide the API.
+- Cloudflare D1 should store authoritative application data.
+- Use explicit database migrations.
+- Use secure authentication and role-based permissions.
+- Validate all incoming data on the server.
+- Apply rate limiting to appropriate public endpoints.
+- Use database transactions or equivalent safe mechanisms for critical booking and queue operations.
+- Protect sensitive patient information.
+- Never expose secrets or privileged configuration to the PWA.
+- Keep production database configuration and security settings intact.
+
+Do not create a second database or duplicate backend merely to make one screen work.
+
+## Single source of truth
+
+The backend database is the authoritative source for:
+
+- Hospitals and clinics.
+- Doctors.
+- Staff accounts and permissions.
+- Doctor schedules.
+- Doctor future availability.
+- Patient records.
+- Appointments.
+- Queue numbers.
+- Consultation state.
+- Payments and payment verification.
+- Daily register and operational status.
+
+The PWA and Android applications must read and update these shared records through authenticated or appropriately public API routes.
+
+---
+
+# 4. Patient booking PWA — required page and workflow
+
+The patient page must be simple, mobile-friendly, clear and fast.
+
+Do not show unnecessary technical details.
+
+The booking page must follow this order.
+
+## Step 1 — Hospital / Clinic
+
+Show the actual registered hospital or clinic.
+
+Allow the patient to select the appropriate clinic where multiple clinics are available.
+
+Display the actual clinic name and relevant doctor information.
+
+## Step 2 — Doctor live status
+
+Show the selected doctor's current availability and consultation status.
+
+There are two separate concepts:
+
+**Doctor location / availability**
+- In Town.
+- Out of Town.
+- On leave / unavailable.
+- Availability not yet updated.
+
+**Consultation status**
+- Consultation not started.
+- Consultation in progress.
+- Consultation paused / on break.
+- Consultation finished.
+
+Do not confuse doctor being in town with consultation already being started.
+
+When consultation is running, prominently display the current patient in the chamber:
+
+**Consultation in progress — Patient in chamber: Q-5**
+
+The displayed queue number must come from the actual backend consultation record.
+
+When consultation has not started, show:
+
+**Consultation has not started.**
+
+When the doctor is out of town for the selected future date, clearly show:
+
+**Doctor is Out of Town on this date. Please choose another date.**
+
+If a return date is available, show:
+
+**Doctor expected to be back on [saved return date].**
+
+The live status must match the doctor and receptionist Android applications.
+
+Use a dark green, visibly blinking status indicator for the doctor being in town / available, consistent with the intended existing visual treatment.
+
+Do not use red for a positive availability status.
+
+Use appropriate distinct colours for unavailable, warning and consultation states.
+
+## Step 3 — Choose appointment date
+
+Provide a clear date selector or calendar.
+
+The patient must be able to choose an appointment date.
+
+Availability must be loaded from the backend for the selected doctor and date.
+
+Do not assume the doctor is available simply because the calendar allows selecting a date.
+
+The calendar must reflect:
+
+- Doctor in town.
+- Doctor out of town.
+- Hospital closed.
+- Doctor leave.
+- Future availability plan.
+- Saved return date.
+- Any valid authorised date-specific exception.
+
+If the doctor changes their future availability plan, the patient page must display the updated information.
+
+The page must not continue showing an old schedule from local storage or stale service-worker content.
+
+Do not display a hospital-assigned appointment session or timing as if it were a confirmed patient booking time unless the actual system explicitly supports and assigns it.
+
+## Step 4 — Patient details
+
+Display fields in this order:
+
+1. Patient full name.
+2. Mobile number.
+3. Village / town / place.
+4. Mobile ownership:
+   - Patient's own mobile.
+   - Family member's mobile.
+
+Validate mobile numbers properly.
+
+Do not issue multiple queue numbers simply because the same patient presses Confirm Booking repeatedly.
+
+## Step 5 — Minimum advance payment
+
+Show the clinic's actual configured minimum advance amount.
+
+Do not invent an amount.
+
+The patient must be able to see the minimum amount before proceeding.
+
+The payment must use the clinic's normal UPI QR code.
+
+## Step 6 — Normal clinic UPI QR payment
+
+Do not build a payment gateway integration unless separately approved.
+
+The clinic's configured UPI QR code must be used.
+
+The QR code must contain or link to the clinic's correct UPI payment information.
+
+When the patient taps the QR code, open an installed UPI application through a standard UPI intent/deep link where supported.
+
+Prefill the minimum configured payment amount.
+
+The patient should also be able to scan the QR code using another device.
+
+Important:
+
+- Do not falsely claim payment was received.
+- Do not automatically mark a booking as paid simply because the patient opened a UPI application.
+- The receptionist must verify actual payment when the patient arrives.
+- Keep payment status and booking status separate.
+- A booking can be issued immediately without waiting for payment-gateway confirmation.
+
+## Step 7 — Confirm booking
+
+The booking confirmation must:
+
+- Submit the booking to the backend.
+- Issue the queue number immediately.
+- Return the actual server-generated queue number.
+- Generate or display the appointment QR code.
+- Display the booking confirmation clearly.
+- Prevent duplicate bookings caused by repeated taps.
+- Handle slow connections and retry situations safely.
+
+Do not show a false three-minute waiting countdown.
+
+Do not delay issuing the queue number for artificial payment confirmation.
+
+Do not generate a queue number locally and later replace it with another number.
+
+The backend must issue the authoritative number.
+
+## Step 8 — Appointment confirmation and QR
+
+After a successful booking, display:
+
+- Clinic name.
+- Doctor name.
+- Patient name.
+- Appointment date.
+- Queue number.
+- Appointment reference.
+- Appointment QR code.
+- Payment status.
+- Clear instructions to show the QR code or queue number at the clinic.
+
+The QR code must represent a unique booking reference or another secure, non-guessable identifier.
+
+Do not put unnecessary patient personal information into the QR code.
+
+## Step 9 — Family booking
+
+Provide a clearly visible **New Patient Booking** button.
+
+A family member must be able to book another patient from the same device.
+
+A family can have multiple legitimate bookings, including for different family members.
+
+Do not block all bookings merely because the mobile number is shared.
+
+Use patient identity, booking date, clinic, doctor and idempotency rules to distinguish a legitimate new family booking from a repeated confirmation of the same booking.
+
+## Step 10 — Live queue
+
+Provide a patient-facing live queue view.
+
+Show the current patient in consultation and the patient's own booking status where appropriate.
+
+Possible states:
+
+- Waiting.
+- In consultation.
+- Completed.
+- Absent / missed turn.
+- Cancelled.
+
+Display accurate data from the same backend records used by the doctor and receptionist.
+
+Refresh automatically at an appropriate interval or use a real-time mechanism if available.
+
+Avoid excessive polling.
+
+---
+
+# 5. Unified queue numbering — critical requirement
+
+This is one of the most important parts of the entire system.
+
+There must be one shared queue sequence for each clinic, doctor and operating date, according to the actual clinic's queue configuration.
+
+Example:
+
+- First online booking: Q-1.
+- Second receptionist walk-in: Q-2.
+- Third online booking: Q-3.
+- Fourth walk-in: Q-4.
+
+Do not create separate online and walk-in sequences.
+
+Do not use W-1, W-2 or another walk-in prefix.
+
+Do not issue duplicate queue numbers.
+
+The doctor, receptionist and patient must see exactly the same number.
+
+## Booking and queue rules
+
+1. Online bookings and receptionist bookings use the same queue sequence.
+2. Queue numbers are issued by the backend.
+3. Queue allocation must be concurrency-safe.
+4. Two simultaneous booking requests must not receive the same number.
+5. Repeated Confirm Booking requests must not create duplicate queue entries.
+6. Network timeouts and retries must not accidentally allocate another queue number.
+7. Use idempotency keys and suitable database uniqueness constraints.
+8. The receptionist must be able to search for an existing online booking.
+9. If the patient already has an online booking, the receptionist must verify it and use the same queue number.
+10. Do not issue another number simply because the patient arrives at the clinic.
+11. Legitimate separate family bookings must remain possible.
+12. Do not reuse an issued queue number for a different patient on the same operating date.
+13. Queue numbering must remain consistent after application restarts and network interruptions.
+
+Define the exact scope of a queue sequence from the actual clinic and doctor configuration. Document the rule and enforce it consistently.
+
+Write automated tests for simultaneous bookings and repeated confirmation requests.
+
+---
+
+# 6. Receptionist Android application
+
+The receptionist application is the operational control point for the clinic.
+
+It must support:
+
+- Staff login.
+- Correct clinic selection based on account permissions.
+- Daily patient list.
+- Online bookings.
+- Walk-in registrations.
+- Search by patient name.
+- Search by mobile number.
+- Search by queue number.
+- Search by booking reference.
+- Online booking verification.
+- Existing queue number lookup.
+- Payment verification.
+- Cash and UPI payment recording where configured.
+- Waiting status.
+- In-consultation status.
+- Completed status.
+- Absent / missed turn status.
+- Daily register.
+- Daily summary.
+- Patient arrival management.
+
+## Online booking verification
+
+When an online patient arrives:
+
+1. Search their booking.
+2. Verify the patient and booking details.
+3. Confirm the existing queue number.
+4. Update arrival/payment information as appropriate.
+5. Do not create another queue entry.
+
+## Walk-in registration
+
+Walk-in patients must receive the next available number in the same shared queue sequence.
+
+The backend must perform the allocation.
+
+## Receptionist override
+
+The receptionist may need to register an actual patient arriving during a weekday even if the configured doctor session has ended or reached capacity.
+
+Implement a clearly labelled, permission-controlled override for legitimate operational cases.
+
+Do not silently bypass all restrictions.
+
+For Sundays or other explicitly configured holidays, require the appropriate authorised override and record the reason.
+
+Record who performed the override, when it occurred and why.
+
+Do not let a receptionist override doctor leave or doctor-out-of-town status without the appropriate permission and explicit operational justification.
+
+Never allow an override to create duplicate queue numbers.
+
+---
+
+# 7. Doctor Android application
+
+The doctor application must provide a clean and reliable operational dashboard.
+
+The doctor must see:
+
+- Clinic and doctor information.
+- Selected operating date.
+- Current consultation status.
+- Current patient in chamber.
+- Next patient.
+- Waiting queue.
+- Absent / missed-turn patients where operationally required.
+- Emergency or priority patients.
+- Queue alerts.
+- Consultation controls.
+- Location and availability controls.
+- Future availability planning.
+
+## Consultation workflow
+
+The doctor must be able to:
+
+- Start consultation.
+- Pause consultation / take a break.
+- Resume consultation.
+- Extend consultation hours where permitted.
+- Complete the current consultation.
+- Move to the next eligible patient.
+- Mark a patient absent.
+- Handle an absent patient returning later according to the clinic's priority policy.
+- Manage emergency priority.
+
+The current patient in consultation must be represented by one authoritative backend record.
+
+Starting and completing a consultation must update the shared backend.
+
+The patient PWA and receptionist application must reflect the changes.
+
+## Completed patients
+
+Completed patients must not continue appearing in the doctor's active patient list.
+
+The main doctor queue should show only the operationally relevant patients:
+
+- Waiting.
+- Currently in consultation.
+- Absent / missed-turn patients where needed.
+- Other genuinely active queue states.
+
+Completed records must remain in the historical register and reporting system, but they should not clutter the active queue.
+
+Do not delete completed appointment records simply to remove them from the active screen.
+
+---
+
+# 8. Doctor location and future availability management
+
+This functionality must be fully connected to the backend.
+
+The doctor must be able to save future availability plans for selected dates or date ranges.
+
+Examples:
+
+- Doctor in town.
+- Doctor out of town.
+- Doctor on leave.
+- Hospital closed.
+- Doctor returns on a specified date.
+
+## Future availability requirements
+
+The doctor must be able to:
+
+1. Select a start date.
+2. Select an end date or return date.
+3. Choose the appropriate location / availability status.
+4. Save the plan to the backend.
+5. Receive confirmation that the server accepted it.
+6. Reopen the screen and see the saved plan.
+7. Edit the plan if circumstances change.
+8. Reset or clear a future plan when the plan changes.
+
+A **Reset Availability Plan** button must be provided.
+
+Reset must perform a real server-side update or deletion according to the correct data model.
+
+It must not merely clear local text fields.
+
+The UI must show whether the operation succeeded or failed.
+
+Do not report success before the server confirms it.
+
+## Patient PWA synchronisation
+
+The patient PWA must display the saved future availability for the selected appointment date.
+
+If the doctor marks themselves out of town, the patient must see that the selected date is unavailable.
+
+If the doctor changes the plan, the patient page must reflect the latest saved plan.
+
+If the doctor resets the plan, the patient page must reflect the reset.
+
+Do not use a generic current-day location value to answer a future-date availability question.
+
+The API must return date-specific availability and, where relevant, the expected return date.
+
+Use consistent date formats and India Standard Time rules.
+
+---
+
+# 9. Live consultation synchronisation
+
+The patient PWA, doctor app and receptionist app must all reflect the same consultation state.
+
+When the doctor starts a consultation:
+
+- The backend must record the active patient and consultation state.
+- The patient PWA must show that consultation has started.
+- The patient PWA must show the current queue number in the chamber.
+- The receptionist must see the same current patient.
+- The doctor dashboard must show the same current patient.
+
+When the doctor completes a consultation:
+
+- The backend must mark that appointment completed.
+- The patient-facing live status must update.
+- The receptionist must see the completed status.
+- The doctor active queue must remove the patient.
+- The patient must remain available in the historical register.
+
+When consultation is paused or resumed, all applications must reflect the correct status.
+
+Use the backend as the source of truth.
+
+Do not implement separate independent consultation state in each application.
+
+If polling is used, select sensible refresh intervals and handle application lifecycle, offline states and failures.
+
+---
+
+# 10. Backend API and database design
+
+Inspect the existing schema and API before changing them.
+
+Do not create duplicate endpoints or incompatible data models.
+
+Design or correct the backend to support:
+
+- Hospital registration and configuration.
+- Doctor profiles.
+- Staff authentication.
+- Role permissions.
+- Patient booking.
+- Patient lookup.
+- Queue allocation.
+- Online booking idempotency.
+- Walk-in registration.
+- Online booking verification.
+- Payment status updates.
+- Consultation start.
+- Consultation pause and resume.
+- Consultation completion.
+- Absent / missed-turn management.
+- Emergency priority.
+- Doctor location updates.
+- Future availability plans.
+- Availability reset.
+- Public date-specific availability.
+- Public live consultation status.
+- Daily register and reports.
+- Hospital settings.
+- Doctor schedules.
+- Operational overrides.
+
+## Database integrity
+
+Use proper:
+
+- Primary keys.
+- Foreign keys where appropriate.
+- Unique constraints.
+- Indexes.
+- Transactions.
+- Validation.
+- Timestamps.
+- Status transitions.
+- Audit records.
+
+Make queue allocation atomic.
+
+Protect against race conditions.
+
+Ensure all records are scoped to the correct clinic and doctor.
+
+Never allow one clinic to read another clinic's private patient data.
+
+Do not expose patient personal information through public live-status endpoints.
+
+Public live-status endpoints should return only the minimum information required to show the consultation state and queue number.
+
+---
+
+# 11. Authentication, privacy and security
+
+This is a healthcare application and must treat patient information responsibly.
+
+Implement or verify:
+
+- Secure password hashing.
+- Secure session handling.
+- Role-based access control.
+- Hospital-level data isolation.
+- Server-side input validation.
+- Rate limiting.
+- Secure secret management.
+- Appropriate CORS restrictions.
+- Safe error messages.
+- Protection against duplicate requests.
+- Protection against unauthorised administrative actions.
+- Audit trails for important operational changes.
+
+Do not put secrets in Android source code or PWA JavaScript.
+
+Do not trust client-side role checks.
+
+Do not return patient names, mobile numbers or other personal details from public endpoints unless there is a documented, necessary and appropriately protected reason.
+
+Do not claim regulatory certification or compliance without evidence.
+
+---
+
+# 12. Payment handling
+
+The intended payment flow is simple:
+
+- Clinic configures its UPI ID and normal payment QR.
+- Patient sees the required advance amount.
+- Patient opens a UPI application through the QR/deep link.
+- Queue number is issued immediately after a successful booking request.
+- Payment is verified by the clinic/receptionist.
+- Payment status is updated in the shared backend.
+
+Keep the following separate:
+
+- Booking created.
+- Payment initiated.
+- Payment verified.
+- Payment pending.
+- Payment failed or not received.
+
+Do not create a payment gateway or webhook dependency for this requirement.
+
+Do not fabricate successful payments.
+
+---
+
+# 13. PWA reliability and service-worker behaviour
+
+The patient PWA has previously displayed old content despite source updates. Treat stale deployment and caching as a critical reliability issue.
+
+Inspect:
+
+- Service worker lifecycle.
+- Cache versioning.
+- Install and activate events.
+- `skipWaiting`.
+- `clients.claim`.
+- Navigation requests.
+- HTML caching.
+- API caching.
+- Static asset caching.
+- Browser update checks.
+- Installed PWA update behaviour.
+- Cloudflare Pages deployment output.
+
+Use a cache strategy appropriate for a healthcare booking application.
+
+Requirements:
+
+1. Booking mutations must never be served from cache.
+2. Live queue and availability API requests must not return stale cached data.
+3. App-shell updates must be reliably detected.
+4. Old caches must be removed safely.
+5. New HTML must not remain hidden behind an old service worker.
+6. Offline behaviour must not create false booking confirmations.
+7. The interface must clearly distinguish offline from online.
+8. A booking is confirmed only after the backend returns a successful response.
+9. Avoid caching sensitive patient responses.
+10. Version the service worker whenever relevant assets or behaviour change.
+
+Provide an obvious version/build identifier in a diagnostic or about area so that the deployed version can be identified during testing.
+
+Do not assume that a successful Cloudflare deployment automatically proves that a user's installed PWA has updated.
+
+---
+
+# 14. Android application quality
+
+The Android applications must be stable and usable on real phones.
+
+Inspect:
+
+- Gradle dependencies.
+- Kotlin code.
+- Jetpack Compose UI.
+- ViewModel lifecycle.
+- StateFlow / Flow usage.
+- Repository implementation.
+- API client.
+- Authentication persistence.
+- Network error handling.
+- Loading and retry states.
+- Date and time handling.
+- QR generation and scanning.
+- Android permissions.
+- Background work.
+- Offline handling.
+- Navigation and back behaviour.
+
+Avoid duplicated business logic between Android and backend.
+
+The backend should determine authoritative queue numbers, booking acceptance, availability and consultation state.
+
+Android should display the returned data.
+
+Provide clear error messages rather than silently reverting to demonstration data.
+
+The application must not show fake success when the backend is unavailable.
+
+---
+
+# 15. User interface and design quality
+
+The product should look like a professional, premium healthcare technology application.
+
+Prioritise:
+
+- Ease of use.
+- Clear hierarchy.
+- Large readable text.
+- Simple workflows.
+- Responsive layouts.
+- Fast loading.
+- Accessibility.
+- Consistent status colours.
+- Clear success and failure messages.
+- Minimal unnecessary steps.
+
+Use a consistent design language across PWA and Android.
+
+Do not redesign working screens unnecessarily.
+
+Do not sacrifice functional accuracy for animation or decoration.
+
+The patient interface should be especially easy for people who are not technically confident.
+
+Support the existing intended languages:
+
+- English.
+- Kannada.
+- Hindi.
+
+Inspect existing translations and ensure new functionality is translated consistently.
+
+Do not leave old wording in one language while updating only English.
+
+---
+
+# 16. Testing — mandatory
+
+Do not finish after writing code.
+
+Test the complete booking and consultation lifecycle.
+
+## Patient booking tests
+
+- First online booking receives the correct queue number.
+- Repeated Confirm Booking taps do not create duplicates.
+- Slow network and request retries do not create duplicate bookings.
+- Two simultaneous booking requests receive distinct numbers.
+- A legitimate second family booking is accepted.
+- Invalid mobile numbers are rejected.
+- Required patient details are validated.
+- UPI payment link contains the correct configured amount.
+- Queue number is displayed only after successful backend confirmation.
+- Appointment QR represents the correct booking.
+
+## Receptionist tests
+
+- Existing online booking can be found.
+- Existing queue number is reused.
+- No duplicate number is generated at arrival.
+- Walk-in receives the next shared queue number.
+- Payment can be verified separately.
+- Authorised weekday override works correctly.
+- Sunday override requires explicit permission.
+- Override reason and user are recorded.
+
+## Doctor tests
+
+- Consultation starts correctly.
+- Current patient is visible in the backend.
+- Current patient number is shown on the PWA.
+- Pause and resume work.
+- Consultation completion updates every interface.
+- Completed patients disappear from the active queue.
+- Historical records remain available.
+- Absent patient handling works.
+
+## Future availability tests
+
+- Future plan saves to the server.
+- Plan remains after application restart.
+- Patient PWA reflects the saved date-specific status.
+- Editing a plan updates the PWA.
+- Resetting a plan updates the server.
+- Resetting a plan updates the PWA.
+- Return date is displayed correctly.
+- Out-of-town dates cannot be booked unless an authorised exception applies.
+
+## Synchronisation tests
+
+- Doctor starts consultation and PWA updates.
+- Doctor completes consultation and receptionist updates.
+- Receptionist registers a walk-in and doctor queue updates.
+- Patient booking appears in receptionist and doctor applications.
+- Every interface shows the same queue number.
+- No stale or conflicting state is displayed.
+
+## Security tests
+
+- Unauthorised staff cannot access protected routes.
+- One clinic cannot access another clinic's records.
+- Public endpoints expose no unnecessary personal data.
+- Invalid requests are rejected.
+- Duplicate requests are handled safely.
+- Critical operations are auditable.
+
+Run existing tests as well as new tests.
+
+Fix failures rather than simply reporting them.
+
+---
+
+# 17. Deployment and release management
+
+Do not overwrite production configuration blindly.
+
+Inspect the current deployment arrangement first.
+
+Identify:
+
+- Android source branch.
+- Backend production branch.
+- PWA deployment branch.
+- Cloudflare Pages project.
+- Cloudflare Worker name.
+- D1 database binding.
+- Migration history.
+- Required secrets.
+- GitHub Actions workflows.
+- Production URLs.
+
+Preserve valid production configuration and existing data.
+
+Never reset or delete a production database to solve a development problem.
+
+Never insert fake demonstration patients into production.
+
+Before deployment:
+
+1. Run backend tests.
+2. Run Android tests.
+3. Build the Android debug APK.
+4. Validate PWA files.
+5. Validate database migrations.
+6. Review the changes.
+7. Deploy backend if required.
+8. Deploy PWA if required.
+9. Verify workflow results.
+10. Verify the resulting commit and deployment.
+11. Build a fresh APK from the final source.
+12. Verify that the APK artifact belongs to the latest intended commit.
+
+Do not provide an old APK or old PWA build as if it contains new changes.
+
+A successful build is not the same as a successful deployment.
+
+A successful deployment is not the same as a verified end-to-end feature.
+
+State exactly what has been tested and what remains unverified.
+
+---
+
+# 18. Work method — do not repeat the previous development confusion
+
+Work in controlled, logically grouped stages.
+
+## Stage A — Full project audit
+
+Produce:
+
+- Architecture diagram.
+- Project folder map.
+- Android module assessment.
+- PWA assessment.
+- Backend assessment.
+- Database assessment.
+- Deployment assessment.
+- Feature-by-feature status.
+- List of defects.
+- List of missing functionality.
+- Risks and dependencies.
+
+Do not modify code until this baseline is clear.
+
+## Stage B — Define the single source of truth
+
+Document:
+
+- Data model.
+- Queue numbering scope.
+- Booking lifecycle.
+- Consultation lifecycle.
+- Availability lifecycle.
+- Payment lifecycle.
+- API contracts.
+- Authentication and permissions.
+
+Make sure all applications use the same rules.
+
+## Stage C — Correct backend and database
+
+Fix data integrity and API behaviour first.
+
+The backend must become reliable before UI screens are adjusted to depend on it.
+
+## Stage D — Correct Android applications
+
+Connect the doctor and receptionist applications to the correct backend.
+
+Fix booking, queue, consultation, future availability and completed-patient behaviour.
+
+## Stage E — Correct patient PWA
+
+Implement the correct booking order, payment QR flow, immediate queue issuance, family booking, availability and live queue.
+
+## Stage F — Integration testing
+
+Test the complete flow across all three interfaces using the same database.
+
+## Stage G — Deployment and release
+
+Deploy only after the required tests pass.
+
+Produce a fresh APK and deploy the latest PWA.
+
+---
+
+# 19. Non-negotiable development rules
+
+1. Do not assume previous requested features are complete.
+2. Do not use old conversation summaries as proof of implementation.
+3. Inspect the actual source code.
+4. Do not create disconnected mock screens.
+5. Do not use local fake data in production.
+6. Do not generate queue numbers independently in different applications.
+7. Do not create separate online and walk-in queue sequences.
+8. Do not delay booking confirmation with an artificial three-minute timer.
+9. Do not require payment-gateway confirmation to issue the queue number.
+10. Do not falsely mark payments as received.
+11. Do not allow repeated booking taps to create duplicate records.
+12. Do not let completed patients remain in the active doctor queue.
+13. Do not let future availability changes remain only on the device.
+14. Do not claim a reset succeeded unless the backend confirms it.
+15. Do not display old availability or queue data as live.
+16. Do not overwrite production settings without understanding them.
+17. Do not remove existing working features without a reason.
+18. Do not delete historical patient records to clean up a screen.
+19. Do not claim a build or deployment succeeded without checking its result.
+20. Do not stop after producing an analysis report if the task is to implement the required corrections.
+
+If a required external credential or production setting is unavailable, identify it precisely. Do not invent it or replace it with an unsafe workaround.
+
+If a feature requires a decision that cannot safely be inferred, document the decision and its consequences instead of silently choosing an arbitrary behaviour.
+
+---
+
+# 20. Required final deliverables
+
+At the end of the project, provide:
+
+### A. Technical audit
+A clear explanation of the actual starting state, including what was already working and what was broken.
+
+### B. Corrected architecture
+A diagram showing how the PWA, doctor app, receptionist app, backend and database communicate.
+
+### C. Implementation report
+For every requirement, show:
+
+- Original problem.
+- Files changed.
+- Backend routes changed.
+- Database migrations added or modified.
+- Tests added.
+- Test results.
+- Current implementation status.
+
+### D. Backend
+A complete working backend with documented API routes, correct database migrations, security and tests.
+
+### E. Patient PWA
+A complete working patient booking and live queue application.
+
+### F. Android applications
+Updated doctor and receptionist applications connected to the shared backend.
+
+### G. Release artifacts
+- Latest production PWA deployment URL.
+- Latest deployment commit.
+- Fresh Android debug APK.
+- APK build commit.
+- Build and test results.
+
+### H. Outstanding issues
+List anything that genuinely remains incomplete or requires clinic-owner action.
+
+Do not hide unresolved issues.
+
+---
+
+# 21. Acceptance criteria — the system is not complete until this works
+
+Demonstrate this complete real-world scenario:
+
+1. A patient opens the PWA.
+2. The patient selects the clinic and doctor.
+3. The PWA shows the correct current consultation status.
+4. The patient selects an available date.
+5. The PWA reflects the doctor's saved future availability.
+6. The patient enters their name, mobile number and village.
+7. The patient sees the clinic's configured minimum advance.
+8. The patient opens the clinic's normal UPI QR/deep link.
+9. The patient confirms the booking.
+10. The backend immediately issues one queue number.
+11. The PWA displays the queue number and appointment QR.
+12. Repeated confirmation does not issue another queue number.
+13. The receptionist searches for the booking.
+14. The receptionist finds the same patient and same queue number.
+15. The receptionist verifies payment separately.
+16. The doctor sees the patient in the shared queue.
+17. The doctor starts consultation.
+18. The PWA shows the current patient in the chamber with the correct queue number.
+19. The receptionist sees the same consultation state.
+20. The doctor completes consultation.
+21. The patient is removed from the active doctor queue.
+22. The completed appointment remains in the historical register.
+23. A new walk-in patient is registered.
+24. The walk-in receives the next number in the same queue sequence.
+25. All applications show the same queue state.
+26. The doctor changes a future availability plan.
+27. The plan is saved to the backend.
+28. The PWA reflects the updated availability for that date.
+29. The doctor resets the future availability plan.
+30. The reset is saved to the backend and reflected on the PWA.
+
+All these operations must use actual shared backend data.
+
+A visual demonstration or mocked API response is not sufficient.
+
+---
+
+# 22. Your first response after receiving this prompt
+
+Start with the full technical audit.
+
+Do not immediately redesign the UI.
+
+Do not generate a new application from scratch before understanding the existing code.
+
+Do not assume that the README describes the current production architecture.
+
+Tell me:
+
+1. What is the actual current architecture?
+2. Which Android functionality is genuinely connected to the backend?
+3. Which PWA functionality is genuinely connected to the backend?
+4. Which database and backend are actually in use?
+5. What is working?
+6. What is broken?
+7. What is missing?
+8. Which previous changes are present in the source but not verified in runtime?
+9. What are the most serious causes of the current problems?
+10. What exact implementation sequence will make the complete system reliable?
+
+Then proceed with the implementation in the stages above.
+
+**My goal is not to create another attractive demo. My goal is to finish one dependable, integrated doctor appointment, patient booking and clinic queue management platform that works correctly in real clinic operations.**

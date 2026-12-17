@@ -1,0 +1,64 @@
+name: Deploy patient PWA to Firebase Hosting
+
+on:
+  # Production publication is restricted to the Licensed branch.
+  workflow_dispatch:
+  push:
+    branches: [clinicqueue-licensed]
+    paths:
+      - "patient-pwa/**"
+      - ".github/workflows/firebase-hosting-deploy.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clinicqueue-licensed-firebase-hosting-live
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy patient PWA
+    runs-on: ubuntu-latest
+    environment: firebase-production
+    steps:
+      - name: Refuse non-Licensed deployment
+        run: test "$GITHUB_REF_NAME" = "clinicqueue-licensed" || { echo "Refusing to deploy anything except clinicqueue-licensed"; exit 1; }
+
+      - name: Checkout Licensed branch only
+        uses: actions/checkout@v4
+        with:
+          ref: clinicqueue-licensed
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install PWA dependencies
+        run: npm install --no-audit --no-fund
+        working-directory: patient-pwa
+
+      - name: Build patient PWA
+        run: npm run build
+        working-directory: patient-pwa
+        env:
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIRESTORE_DATABASE_ID: ai-studio-android-clinicqu-d90fe0ba-7acf-428e-ac17-bb65b0b1aa0f
+          VITE_CLINIC_API_URL: ${{ vars.VITE_CLINIC_API_URL || 'https://clinicqueue-licensed-clinic-api.ezygames1234.workers.dev' }}
+          VITE_DEFAULT_CLINIC_ID: ${{ vars.VITE_DEFAULT_CLINIC_ID || 'l3oVt9DgQwUmrSFaWxrA' }}
+
+      - name: Authenticate Firebase CLI
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "Missing FIREBASE_SERVICE_ACCOUNT secret"; exit 1; }
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-service-account.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-service-account.json" >> "$GITHUB_ENV"
+
+      - name: Deploy Hosting
+        run: npx --yes firebase-tools deploy --only hosting --project gen-lang-client-0473210133 --non-interactive

@@ -1,0 +1,15 @@
+{
+  "name": "clinicqueue-licensed-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --check src/index.js && node --check src/firestore-rest.js && node --test test/*.test.js",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "jose": "^5.9.6"
+  },
+  "devDependencies": {
+    "wrangler": "^3.100.0"
+  }
+}

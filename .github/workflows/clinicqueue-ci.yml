@@ -1,0 +1,184 @@
+name: ClinicQueue CI
+
+on:
+  push:
+    branches: [main, firebase-complete-system, clinicqueue-licensed]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  pull_request:
+    branches: [main, clinicqueue-licensed]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clinicqueue-ci-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Select Licensed project verification jobs
+    runs-on: ubuntu-latest
+    outputs:
+      android: ${{ steps.filter.outputs.android }}
+      pwa: ${{ steps.filter.outputs.pwa }}
+      functions: ${{ steps.filter.outputs.functions }}
+      clinic_api: ${{ steps.filter.outputs.clinic_api }}
+      firestore: ${{ steps.filter.outputs.firestore }}
+    steps:
+      - name: Run full verification for every Licensed branch push
+        id: filter
+        run: |
+          echo "android=true" >> "$GITHUB_OUTPUT"
+          echo "pwa=true" >> "$GITHUB_OUTPUT"
+          echo "functions=true" >> "$GITHUB_OUTPUT"
+          echo "clinic_api=true" >> "$GITHUB_OUTPUT"
+          echo "firestore=true" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Generate temporary CI debug signing key
+        id: create-ci-signing-key
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          KEY_SHA1="$(keytool -list -v -keystore "$GITHUB_WORKSPACE/debug.keystore" -storepass android -alias androiddebugkey | awk -F': ' '/SHA1:/{print $2; exit}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          test -n "$KEY_SHA1" || { echo "Could not read temporary CI keystore SHA-1"; exit 1; }
+          echo "sha1=$KEY_SHA1" >> "$GITHUB_OUTPUT"
+      - name: Compile debug APK
+        env:
+          ANDROID_DEBUG_KEYSTORE_PATH: ${{ github.workspace }}/debug.keystore
+          ANDROID_DEBUG_KEYSTORE_PASSWORD: android
+          ANDROID_DEBUG_KEY_ALIAS: androiddebugkey
+          ANDROID_DEBUG_KEY_PASSWORD: android
+        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Verify APK signing certificate
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -n "$APKSIGNER" || { echo "Could not locate Android apksigner"; exit 1; }
+          "$APKSIGNER" verify --print-certs "$APK"
+          ACTUAL_SHA1="$("$APKSIGNER" verify --print-certs "$APK" | sed -nE 's/.*certificate SHA-1 digest: ([0-9A-Fa-f:]+).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          echo "APK signer SHA-1: $ACTUAL_SHA1"
+          EXPECTED_SHA1="${{ steps.create-ci-signing-key.outputs.sha1 }}"
+          echo "Expected restored CI keystore SHA-1: $EXPECTED_SHA1"
+          test -n "$EXPECTED_SHA1" || { echo "Expected signing fingerprint was not exported"; exit 1; }
+          test "$ACTUAL_SHA1" = "$EXPECTED_SHA1" || { echo "APK signer does not match the restored CI keystore"; exit 1; }
+      - name: Run JVM unit tests
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+      - name: Name licensed-branch preview APK
+        if: success() && github.ref_name == 'clinicqueue-licensed'
+        run: |
+          test "$GITHUB_REF_NAME" = "clinicqueue-licensed" || { echo "Refusing to label a non-licensed branch as the licensed edition"; exit 1; }
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/ClinicQueue-Licensed-Preview-Not-Enforced.apk
+      - name: Upload licensed-branch preview APK
+        if: success() && github.ref_name == 'clinicqueue-licensed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClinicQueue-Licensed-Preview-Not-Enforced
+          path: app/build/outputs/apk/debug/ClinicQueue-Licensed-Preview-Not-Enforced.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  patient-pwa-build:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.pwa == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install PWA dependencies
+        run: npm install --no-audit --no-fund
+        working-directory: patient-pwa
+      - name: Build patient PWA
+        run: npm run build
+        working-directory: patient-pwa
+      - name: Upload Licensed patient PWA build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClinicQueue-Licensed-PWA-Preview
+          path: patient-pwa/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  functions-unit:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.functions == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run booking-core tests
+        run: npm test --prefix functions
+
+  firestore-rules:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.firestore == 'true'
+    name: Firestore rules emulator tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install test dependencies
+        run: npm install --no-save firebase@^11 @firebase/rules-unit-testing@^4 firebase-tools@^14
+      - name: Run Firestore rules tests once
+        run: npx firebase emulators:exec --only firestore --project demo-clinicqueue --config firebase.json "node --test firestore.test.js licensing-poc/firestore-claims.test.js"
+        env:
+          CI: true
+
+  clinic-api-unit:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.clinic_api == 'true'
+    name: Licensed clinic API security tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install clinic API dependencies
+        run: npm install --no-audit --no-fund
+        working-directory: clinic-api
+      - name: Run clinic API security tests
+        run: npm test
+        working-directory: clinic-api

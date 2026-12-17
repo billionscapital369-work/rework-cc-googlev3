@@ -1,0 +1,191 @@
+import React from 'react';
+import { AppLanguage } from '../domain/models';
+import { LocalizedStrings } from '../localization/strings';
+import { LanguageSwitcher } from './StatusComponents';
+import { DemoPersona, DEMO_USERS } from '../services/clinicRepository';
+import { isFirebaseConfigured } from '../services/firebaseClient';
+import {
+  AlertTriangle,
+  Building2,
+  ClipboardList,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+  Stethoscope,
+  UserCheck,
+} from 'lucide-react';
+
+export const AuthScreen: React.FC<{
+  strings: LocalizedStrings;
+  selectedLanguage: AppLanguage;
+  onSelectLanguage: (lang: AppLanguage) => void;
+  isSigningIn: boolean;
+  authError: string | null;
+  onGoogleSignIn: () => void;
+  onEnterDemoMode: (persona: DemoPersona) => void;
+}> = ({
+  strings,
+  selectedLanguage,
+  onSelectLanguage,
+  isSigningIn,
+  authError,
+  onGoogleSignIn,
+  onEnterDemoMode,
+}) => {
+  const personas: { id: DemoPersona; title: string; subtitle: string; icon: React.ReactNode }[] = [
+    {
+      id: 'ADMIN_OWNER',
+      title: 'Clinic Owner & Doctor No. 1',
+      subtitle: DEMO_USERS.ADMIN_OWNER.displayName,
+      icon: <ShieldCheck className="h-4 w-4 text-[#087F8C]" />,
+    },
+    {
+      id: 'DOCTOR_TWO',
+      title: 'Specialist Doctor (DR002)',
+      subtitle: DEMO_USERS.DOCTOR_TWO.displayName,
+      icon: <Stethoscope className="h-4 w-4 text-[#087F8C]" />,
+    },
+    {
+      id: 'RECEPTIONIST',
+      title: 'Reception Desk',
+      subtitle: DEMO_USERS.RECEPTIONIST.displayName,
+      icon: <ClipboardList className="h-4 w-4 text-[#087F8C]" />,
+    },
+    {
+      id: 'PATIENT',
+      title: 'Patient Booking Portal',
+      subtitle: DEMO_USERS.PATIENT.displayName,
+      icon: <UserCheck className="h-4 w-4 text-[#087F8C]" />,
+    },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#F5FAFC] flex flex-col justify-between p-4 sm:p-6">
+      <div className="mx-auto w-full max-w-2xl flex justify-end">
+        <LanguageSwitcher selected={selectedLanguage} onSelect={onSelectLanguage} />
+      </div>
+
+      <div className="mx-auto w-full max-w-lg my-8 rounded-2xl border border-[#D2E0E6] bg-white p-6 sm:p-8 space-y-6">
+        <div className="flex items-center gap-3">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#087F8C] text-white shrink-0">
+            <Building2 className="h-6 w-6" />
+          </div>
+          <div>
+            <h1 className="text-2xl font-bold text-[#172B3A]">{strings.appTitle}</h1>
+            <p className="text-xs font-medium text-[#526A78]">{strings.appSubtitle}</p>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <h2 className="text-lg font-bold text-[#172B3A]">{strings.signInTitle}</h2>
+          <p className="text-sm text-[#526A78] leading-relaxed">{strings.signInBody}</p>
+        </div>
+
+        {authError && (
+          <div className="rounded-xl border border-[#F5B7B7] bg-[#FDE4E4] p-3 text-sm text-[#B91C1C]">
+            {authError}
+          </div>
+        )}
+
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            disabled={!isFirebaseConfigured || isSigningIn}
+            onClick={onGoogleSignIn}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#087F8C] px-4 py-3 text-sm font-semibold text-white hover:bg-[#066974] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {isSigningIn ? 'Signing in…' : strings.signInWithGoogle}
+          </button>
+          {!isFirebaseConfigured && (
+            <p className="text-xs text-[#526A78] text-center">
+              Configure <code className="font-mono-tabular">VITE_FIREBASE_*</code> in <code className="font-mono-tabular">.env</code> to connect your live Firebase clinic project, or launch the full local clinic sandbox below.
+            </p>
+          )}
+        </div>
+
+        <div className="border-t border-[#D2E0E6] pt-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold uppercase tracking-wider text-[#526A78]">
+              Local Clinic Workspace (All 4 Roles)
+            </span>
+            <span className="text-xs text-[#087F8C] font-semibold">Saved locally</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {personas.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onEnterDemoMode(p.id)}
+                className="flex items-start gap-2.5 rounded-xl border border-[#D2E0E6] bg-[#F5FAFC]/70 p-3 text-left hover:border-[#087F8C] hover:bg-[#087F8C]/5 transition-colors cursor-pointer"
+              >
+                <div className="mt-0.5 shrink-0">{p.icon}</div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-[#172B3A] leading-snug">{p.title}</div>
+                  <div className="text-[11px] text-[#526A78] truncate mt-0.5">{p.subtitle}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <footer className="text-center text-xs text-[#526A78]">
+        ClinicQueue · Integrated Live Clinic Queue Management
+      </footer>
+    </div>
+  );
+};
+
+export const LicenceGateScreen: React.FC<{
+  title: string;
+  message: string;
+  userEmail: string;
+  isBusy: boolean;
+  onRetry: () => void;
+  onSignOut: () => void;
+  onSwitchToDemo: () => void;
+}> = ({ title, message, userEmail, isBusy, onRetry, onSignOut, onSwitchToDemo }) => (
+  <div className="min-h-screen bg-[#F5FAFC] flex items-center justify-center p-4">
+    <div className="w-full max-w-md rounded-2xl border border-[#D2E0E6] bg-white p-6 space-y-5">
+      <div className="flex items-center gap-3">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#FFF0D4] text-[#C26A00] shrink-0">
+          <AlertTriangle className="h-5 w-5" />
+        </div>
+        <div>
+          <h2 className="text-lg font-bold text-[#172B3A]">{title}</h2>
+          <p className="text-xs text-[#526A78]">Signed in as {userEmail || 'User'}</p>
+        </div>
+      </div>
+
+      <p className="text-sm text-[#172B3A] leading-relaxed">{message}</p>
+
+      <div className="flex flex-wrap gap-2.5">
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={onRetry}
+          className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#087F8C] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#066974] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className={`h-4 w-4 ${isBusy ? 'animate-spin' : ''}`} />
+          {isBusy ? 'Verifying…' : 'Retry Verification'}
+        </button>
+        <button
+          type="button"
+          onClick={onSignOut}
+          className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#D2E0E6] bg-white px-4 py-2.5 text-sm font-semibold text-[#172B3A] hover:bg-[#F5FAFC] cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <LogOut className="h-4 w-4" />
+          Sign Out
+        </button>
+      </div>
+
+      <button
+        type="button"
+        onClick={onSwitchToDemo}
+        className="w-full text-center text-xs font-semibold text-[#087F8C] hover:underline cursor-pointer"
+      >
+        Explore Local Clinic Workspace instead
+      </button>
+    </div>
+  </div>
+);

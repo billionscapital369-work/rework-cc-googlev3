@@ -1,0 +1,48 @@
+name: Deploy ClinicQueue Clinic API to Cloudflare
+
+on:
+  push:
+    branches: [clinicqueue-licensed]
+    paths:
+      - "clinic-api/**"
+      - ".github/workflows/cloudflare-clinic-api-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clinicqueue-clinic-api-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy production Worker
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clinic-api
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: clinic-api/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run clinic API tests
+        run: npm test
+
+      - name: Deploy Cloudflare Worker
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: d46f7a3a2dd6ab99aab4feaa64c8b8a4
+
+# Keep this workflow path in the deployment trigger so cache-only Worker changes deploy.

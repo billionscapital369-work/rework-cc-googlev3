@@ -1,0 +1,253 @@
+{
+  "entities": {
+    "Clinic": {
+      "title": "Clinic",
+      "description": "Single registered clinic profile, UPI configuration, working schedule, and non-PII live state.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Firebase Auth UID of the clinic owner/admin." },
+        "staffUids": { "type": "array", "description": "Authorized staff UIDs (max 50)." },
+        "doctorUids": { "type": "array", "description": "Authorized doctor UIDs (max 25)." },
+        "receptionistUids": { "type": "array", "description": "Authorized receptionist UIDs (max 25)." },
+        "active": { "type": "boolean", "description": "Whether the clinic is active for patient bookings." },
+        "clinicName": { "type": "string" },
+        "townOrCity": { "type": "string" },
+        "logoImageData": { "type": "string", "description": "Compressed clinic logo data URL." },
+        "address": { "type": "string" },
+        "contactNumber": { "type": "string" },
+        "whatsappNumber": { "type": "string" },
+        "email": { "type": "string" },
+        "workingDays": { "type": "array" },
+        "workingHours": { "type": "string" },
+        "clinicInfo": { "type": "string" },
+        "setupCompleted": { "type": "boolean" },
+        "doctorName": { "type": "string" },
+        "doctorSpecialization": { "type": "string" },
+        "upiId": { "type": "string" },
+        "upiPayeeName": { "type": "string" },
+        "upiQrImageData": { "type": "string" },
+        "minAdvanceInr": { "type": "integer" },
+        "dailyCapacity": { "type": "integer" },
+        "sundayClosed": { "type": "boolean" },
+        "doctorLocationStatus": { "type": "string" },
+        "consultationStatus": { "type": "string" },
+        "activeOperatingDate": { "type": "string" },
+        "currentQueueNumber": { "type": "integer" },
+        "currentAppointmentId": { "type": "string" },
+        "extendedHoursNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid", "staffUids", "doctorUids", "receptionistUids", "active",
+        "clinicName", "townOrCity", "doctorName", "doctorSpecialization",
+        "upiId", "upiPayeeName", "minAdvanceInr", "dailyCapacity", "sundayClosed",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "DoctorProfile": {
+      "title": "DoctorProfile",
+      "description": "Individual doctor profile with immutable doctorId, linked account UID, schedule, and live chamber state.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "doctorId": { "type": "string" },
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "designation": { "type": "string" },
+        "specialization": { "type": "string" },
+        "qualification": { "type": "string" },
+        "contactNumber": { "type": "string" },
+        "photoImageData": { "type": "string" },
+        "description": { "type": "string" },
+        "active": { "type": "boolean" },
+        "workingDays": { "type": "array" },
+        "startTime": { "type": "string" },
+        "endTime": { "type": "string" },
+        "currentLocationStatus": { "type": "string" },
+        "consultationStatus": { "type": "string" },
+        "activeOperatingDate": { "type": "string" },
+        "currentQueueNumber": { "type": "integer" },
+        "currentAppointmentId": { "type": "string" },
+        "extendedHoursNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "name", "specialization", "active", "workingDays", "startTime", "endTime", "createdAt", "updatedAt"]
+    },
+    "ReceptionistProfile": {
+      "title": "ReceptionistProfile",
+      "description": "Reception desk staff directory with linked UID/email and active status.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "receptionistId": { "type": "string" },
+        "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "contactNumber": { "type": "string" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "name", "active", "createdAt", "updatedAt"]
+    },
+    "DoctorAvailabilityPlan": {
+      "title": "DoctorAvailabilityPlan",
+      "description": "Per-doctor date-specific availability status keyed by {doctorId}__{dateKey}.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "doctorId": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["IN_CLINIC", "IN_TOWN", "AVAILABLE_FOR_BOOKINGS", "OUT_OF_TOWN", "UNAVAILABLE", "ON_LEAVE", "TEMPORARILY_UNAVAILABLE", "HOSPITAL_CLOSED"]
+        },
+        "returnDate": { "type": "string" },
+        "planGroupId": { "type": "string" },
+        "note": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "doctorId", "dateKey", "status", "returnDate", "planGroupId", "note", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "AvailabilityPlan": {
+      "title": "AvailabilityPlan",
+      "description": "Legacy clinic-wide date availability entry keyed by YYYY-MM-DD (IST).",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "status": { "type": "string" },
+        "returnDate": { "type": "string" },
+        "planGroupId": { "type": "string" },
+        "note": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "dateKey", "status", "returnDate", "planGroupId", "note", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "QueueCounter": {
+      "title": "QueueCounter",
+      "description": "Atomic queue counter per doctor and operating date.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "doctorId": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "lastQueueNumber": { "type": "integer" },
+        "lastAppointmentId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "dateKey", "lastQueueNumber", "lastAppointmentId", "updatedAt"]
+    },
+    "IdempotencyRecord": {
+      "title": "IdempotencyRecord",
+      "description": "Server-side idempotency guard.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "appointmentId": { "type": "string" },
+        "queueNumber": { "type": "integer" },
+        "bookedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "dateKey", "appointmentId", "queueNumber", "bookedByUid", "createdAt"]
+    },
+    "Appointment": {
+      "title": "Appointment",
+      "description": "Authoritative patient appointment and queue entry.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "bookedByUid": { "type": "string" },
+        "staffUids": { "type": "array" },
+        "doctorId": { "type": "string" },
+        "doctorName": { "type": "string" },
+        "doctorSpecialization": { "type": "string" },
+        "doctorUid": { "type": "string" },
+        "operatingDate": { "type": "string" },
+        "queueNumber": { "type": "integer" },
+        "queueLabel": { "type": "string" },
+        "bookingRef": { "type": "string" },
+        "bookingSource": { "type": "string", "enum": ["ONLINE", "WALK_IN"] },
+        "patientName": { "type": "string" },
+        "mobileNumber": { "type": "string" },
+        "villageOrTown": { "type": "string" },
+        "mobileOwnership": { "type": "string", "enum": ["PATIENT_OWN", "FAMILY_MEMBER"] },
+        "queueStatus": { "type": "string", "enum": ["WAITING", "IN_CONSULTATION", "COMPLETED", "ABSENT", "CANCELLED"] },
+        "paymentStatus": { "type": "string", "enum": ["PENDING", "INITIATED", "VERIFIED", "NOT_RECEIVED", "REFUNDED", "REVERSED"] },
+        "paymentMethod": { "type": "string", "enum": ["NONE", "UPI", "CASH"] },
+        "advanceAmountInr": { "type": "integer" },
+        "paidAmountInr": { "type": "integer" },
+        "refundedAmountInr": { "type": "integer" },
+        "paymentReference": { "type": "string" },
+        "arrived": { "type": "boolean" },
+        "emergencyPriority": { "type": "boolean" },
+        "absentReturnPriority": { "type": "boolean" },
+        "overrideUsed": { "type": "boolean" },
+        "overrideType": { "type": "string" },
+        "overrideReason": { "type": "string" },
+        "overrideByUid": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "calledAt": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "clinicId", "bookedByUid", "staffUids", "operatingDate", "queueNumber", "bookingRef",
+        "bookingSource", "patientName", "mobileNumber", "villageOrTown", "mobileOwnership",
+        "queueStatus", "paymentStatus", "paymentMethod", "advanceAmountInr", "paidAmountInr",
+        "arrived", "emergencyPriority", "absentReturnPriority", "overrideUsed", "overrideType",
+        "overrideReason", "overrideByUid", "idempotencyKey", "createdAt", "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only operational audit trail.",
+      "type": "object",
+      "properties": {
+        "clinicId": { "type": "string" },
+        "staffUids": { "type": "array" },
+        "actorUid": { "type": "string" },
+        "actorRole": { "type": "string" },
+        "action": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["clinicId", "staffUids", "actorUid", "actorRole", "action", "targetId", "details", "createdAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Explicit platform admin registry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/clinics/{clinicId}": { "schema": { "$ref": "#/entities/Clinic" }, "description": "Registered clinic and public non-PII state." },
+    "/clinics/{clinicId}/doctors/{doctorId}": { "schema": { "$ref": "#/entities/DoctorProfile" }, "description": "Clinic doctors directory and live chamber states." },
+    "/clinics/{clinicId}/receptionists/{receptionistId}": { "schema": { "$ref": "#/entities/ReceptionistProfile" }, "description": "Clinic receptionists directory." },
+    "/clinics/{clinicId}/doctorAvailability/{availId}": { "schema": { "$ref": "#/entities/DoctorAvailabilityPlan" }, "description": "Per-doctor date-specific future availability." },
+    "/clinics/{clinicId}/availability/{dateKey}": { "schema": { "$ref": "#/entities/AvailabilityPlan" }, "description": "Legacy clinic-wide date availability fallback." },
+    "/clinics/{clinicId}/queueCounters/{dateKey}": { "schema": { "$ref": "#/entities/QueueCounter" }, "description": "Atomic per-doctor and clinic-capacity counters." },
+    "/clinics/{clinicId}/idempotency/{idempotencyKey}": { "schema": { "$ref": "#/entities/IdempotencyRecord" }, "description": "Anti-duplicate booking records." },
+    "/clinics/{clinicId}/appointments/{appointmentId}": { "schema": { "$ref": "#/entities/Appointment" }, "description": "Authoritative appointments and queue entries." },
+    "/clinics/{clinicId}/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable operational audit trail." },
+    "/admins/{userId}": { "schema": { "$ref": "#/entities/AdminUser" }, "description": "Platform administrator accounts." }
+  }
+}

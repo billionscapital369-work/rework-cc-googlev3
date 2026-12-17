@@ -1,0 +1,38 @@
+name: Master licensing dashboard CI
+
+on:
+  push:
+    branches: [clinicqueue-licensed]
+    paths:
+      - 'master-dashboard/**'
+      - '.github/workflows/master-dashboard-ci.yml'
+  pull_request:
+    branches: [clinicqueue-licensed]
+    paths:
+      - 'master-dashboard/**'
+      - '.github/workflows/master-dashboard-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: master-dashboard-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Typecheck and build master dashboard
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: master-dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: master-dashboard/package.json
+      - run: npm install --no-audit --no-fund
+      - run: npm run build

@@ -1,0 +1,46 @@
+name: Deploy ClinicQueue Licensed Firestore Rules
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [clinicqueue-licensed, feature/admin-selectable-clinic-themes]
+    paths:
+      - 'firestore.rules'
+      - '.github/workflows/firebase-licensed-rules-deploy.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clinicqueue-licensed-firestore-rules-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Licensed Firestore rules only
+    runs-on: ubuntu-latest
+    environment: firebase-production
+    steps:
+      - name: Checkout the branch that triggered the rules deployment
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Authenticate Firebase CLI
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "Missing FIREBASE_SERVICE_ACCOUNT secret"; exit 1; }
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-service-account.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-service-account.json" >> "$GITHUB_ENV"
+
+      - name: Identify deployment service account (email only)
+        run: node -e 'const a=require(process.env.GOOGLE_APPLICATION_CREDENTIALS); if (!a.client_email) process.exit(1); console.log("GitHub FIREBASE_SERVICE_ACCOUNT identity:", a.client_email)'
+
+      - name: Deploy Firestore rules only
+        run: npx --yes firebase-tools deploy --only firestore:rules --project gen-lang-client-0473210133 --non-interactive

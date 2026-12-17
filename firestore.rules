@@ -1,0 +1,908 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isSignedIn() {
+      // Only the trusted licensed session endpoint can mint this project-bound claim.
+      return request.auth != null &&
+             request.auth.token.get('clinicqueue_license', false) == true &&
+             request.auth.token.get('clinicqueue_project', '') == 'gen-lang-client-0473210133' &&
+             request.time.toMillis() < request.auth.token.get('clinicqueue_expires_at', 0);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(key) {
+      return key is string && key.size() == 10 && key.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+             request.auth.token.get('email_verified', false) == true &&
+             request.auth.token.get('email', '') == 'ezygames1234@gmail.com';
+    }
+
+    function isAdminFast() {
+      return (request.auth.token.get('email_verified', false) == true &&
+              request.auth.token.get('email', '') == 'ezygames1234@gmail.com') ||
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isAdmin() {
+      return isSignedIn() && isAdminFast();
+    }
+
+    function clinicDoc(clinicId) {
+      return get(/databases/$(database)/documents/clinics/$(clinicId));
+    }
+
+    function clinicExists(clinicId) {
+      return exists(/databases/$(database)/documents/clinics/$(clinicId));
+    }
+
+    function isClinicStaff(clinicId) {
+      return isSignedIn() &&
+             clinicExists(clinicId) &&
+             (request.auth.uid in clinicDoc(clinicId).data.staffUids ||
+              clinicDoc(clinicId).data.ownerUid == request.auth.uid);
+    }
+
+    function isClinicDoctor(clinicId) {
+      return isSignedIn() &&
+             clinicExists(clinicId) &&
+             (request.auth.uid in clinicDoc(clinicId).data.doctorUids ||
+              clinicDoc(clinicId).data.ownerUid == request.auth.uid);
+    }
+
+    function isClinicReceptionist(clinicId) {
+      return isSignedIn() &&
+             clinicExists(clinicId) &&
+             (request.auth.uid in clinicDoc(clinicId).data.receptionistUids ||
+              clinicDoc(clinicId).data.ownerUid == request.auth.uid);
+    }
+
+    function isClinicOwner(clinicId) {
+      return isSignedIn() &&
+             clinicExists(clinicId) &&
+             clinicDoc(clinicId).data.ownerUid == request.auth.uid;
+    }
+
+    function isOwnerFast(clinicId) {
+      return clinicDoc(clinicId).data.ownerUid == request.auth.uid;
+    }
+
+    function isDoctorRoleFast(clinicId) {
+      return request.auth.uid in clinicDoc(clinicId).data.doctorUids || isOwnerFast(clinicId);
+    }
+
+    function isReceptionistRoleFast(clinicId) {
+      return request.auth.uid in clinicDoc(clinicId).data.receptionistUids || isOwnerFast(clinicId);
+    }
+
+    function doctorDoc(clinicId, doctorId) {
+      return get(/databases/$(database)/documents/clinics/$(clinicId)/doctors/$(doctorId));
+    }
+
+    function isLinkedDoctorFast(clinicId, doctorId) {
+      return isValidId(doctorId) &&
+             exists(/databases/$(database)/documents/clinics/$(clinicId)/doctors/$(doctorId)) &&
+             doctorDoc(clinicId, doctorId).data.get('uid', '') == request.auth.uid;
+    }
+
+    function isLinkedDoctor(clinicId, doctorId) {
+      return isSignedIn() && isLinkedDoctorFast(clinicId, doctorId);
+    }
+
+    function isValidUidList(arr, maxLen) {
+      return arr is list &&
+             arr.size() <= maxLen &&
+             (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 128));
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidImageDataUrl(val, maxLen) {
+      return val is string &&
+             val.size() <= maxLen &&
+             (val == '' || val.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$'));
+    }
+
+    function isBookableStatusValue(st) {
+      return st in ['IN_CLINIC', 'IN_TOWN', 'AVAILABLE_FOR_BOOKINGS'];
+    }
+
+    function isValidAvailabilityStatusValue(st) {
+      return st in [
+        'IN_CLINIC', 'IN_TOWN', 'AVAILABLE_FOR_BOOKINGS',
+        'OUT_OF_TOWN', 'UNAVAILABLE', 'ON_LEAVE',
+        'TEMPORARILY_UNAVAILABLE', 'HOSPITAL_CLOSED'
+      ];
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+
+    function isValidClinicLiveStatus(data) {
+      return (!('doctorLocationStatus' in data) ||
+              data.doctorLocationStatus in ['IN_TOWN', 'IN_CLINIC', 'AVAILABLE_FOR_BOOKINGS', 'OUT_OF_TOWN', 'UNAVAILABLE', 'ON_LEAVE', 'TEMPORARILY_UNAVAILABLE', 'NOT_UPDATED']) &&
+             (!('consultationStatus' in data) ||
+              data.consultationStatus in ['NOT_STARTED', 'IN_PROGRESS', 'PAUSED', 'FINISHED']) &&
+             (!('activeOperatingDate' in data) || isValidDateKey(data.activeOperatingDate)) &&
+             (!('currentQueueNumber' in data) || (data.currentQueueNumber is int && data.currentQueueNumber >= 0 && data.currentQueueNumber <= 10000)) &&
+             (!('currentAppointmentId' in data) || (data.currentAppointmentId is string && data.currentAppointmentId.size() <= 128)) &&
+             (!('extendedHoursNote' in data) || (data.extendedHoursNote is string && data.extendedHoursNote.size() <= 120)) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidClinic(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             isValidUidList(data.staffUids, 50) &&
+             isValidUidList(data.doctorUids, 25) &&
+             isValidUidList(data.receptionistUids, 25) &&
+             data.active is bool &&
+             data.clinicName is string && data.clinicName.size() >= 2 && data.clinicName.size() <= 100 &&
+             data.townOrCity is string && data.townOrCity.size() >= 2 && data.townOrCity.size() <= 80 &&
+             data.doctorName is string && data.doctorName.size() >= 2 && data.doctorName.size() <= 80 &&
+             data.doctorSpecialization is string && data.doctorSpecialization.size() >= 2 && data.doctorSpecialization.size() <= 80 &&
+             data.upiId is string && data.upiId.size() >= 3 && data.upiId.size() <= 100 &&
+             data.upiPayeeName is string && data.upiPayeeName.size() >= 2 && data.upiPayeeName.size() <= 80 &&
+             (!('upiQrImageData' in data) || isValidImageDataUrl(data.upiQrImageData, 650000)) &&
+             (!('logoImageData' in data) || isValidImageDataUrl(data.logoImageData, 450000)) &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 240)) &&
+             (!('contactNumber' in data) || (data.contactNumber is string && data.contactNumber.size() <= 24)) &&
+             (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 24)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 120)) &&
+             (!('workingDays' in data) || (data.workingDays is list && data.workingDays.size() <= 7 && data.workingDays.hasOnly([0, 1, 2, 3, 4, 5, 6]))) &&
+             (!('workingHours' in data) || (data.workingHours is string && data.workingHours.size() <= 100)) &&
+             (!('clinicInfo' in data) || (data.clinicInfo is string && data.clinicInfo.size() <= 600)) &&
+             (!('setupCompleted' in data) || data.setupCompleted is bool) &&
+             (!('driveConnected' in data) || data.driveConnected is bool) &&
+             (!('driveAccountEmail' in data) || (data.driveAccountEmail is string && data.driveAccountEmail.size() <= 120)) &&
+             (!('driveFolderName' in data) || (data.driveFolderName is string && data.driveFolderName.size() <= 160)) &&
+             (!('driveLastBackupAt' in data) || (data.driveLastBackupAt is string && data.driveLastBackupAt.size() <= 64)) &&
+             (!('autoBackupEnabled' in data) || data.autoBackupEnabled is bool) &&
+             (!('whatsappEnabled' in data) || data.whatsappEnabled is bool) &&
+             (!('whatsappApiKey' in data) || (data.whatsappApiKey is string && data.whatsappApiKey.size() <= 200)) &&
+             (!('voiceAlertsEnabled' in data) || data.voiceAlertsEnabled is bool) &&
+             (!('themeId' in data) || data.themeId in ['teal', 'chocolate-citrus', 'modern-vibrant', 'gold-navy']) &&
+             data.minAdvanceInr is int && data.minAdvanceInr >= 0 && data.minAdvanceInr <= 50000 &&
+             data.dailyCapacity is int && data.dailyCapacity >= 1 && data.dailyCapacity <= 500 &&
+             data.sundayClosed is bool &&
+             isValidClinicLiveStatus(data) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidClinicUpdate(data, prev) {
+      return (!('staffUids' in data) || isValidUidList(data.staffUids, 50)) &&
+             (!('doctorUids' in data) || isValidUidList(data.doctorUids, 25)) &&
+             (!('receptionistUids' in data) || isValidUidList(data.receptionistUids, 25)) &&
+             data.active is bool &&
+             data.clinicName is string && data.clinicName.size() >= 2 && data.clinicName.size() <= 100 &&
+             data.townOrCity is string && data.townOrCity.size() >= 2 && data.townOrCity.size() <= 80 &&
+             data.upiId is string && data.upiId.size() >= 3 && data.upiId.size() <= 100 &&
+             data.upiPayeeName is string && data.upiPayeeName.size() >= 2 && data.upiPayeeName.size() <= 80 &&
+             (!('upiQrImageData' in data) || data.upiQrImageData == prev.get('upiQrImageData', '') || isValidImageDataUrl(data.upiQrImageData, 650000)) &&
+             (!('logoImageData' in data) || data.logoImageData == prev.get('logoImageData', '') || isValidImageDataUrl(data.logoImageData, 450000)) &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 240)) &&
+             (!('contactNumber' in data) || (data.contactNumber is string && data.contactNumber.size() <= 24)) &&
+             (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 24)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 120)) &&
+             (!('workingDays' in data) || (data.workingDays is list && data.workingDays.size() <= 7 && data.workingDays.hasOnly([0, 1, 2, 3, 4, 5, 6]))) &&
+             (!('workingHours' in data) || (data.workingHours is string && data.workingHours.size() <= 100)) &&
+             (!('clinicInfo' in data) || (data.clinicInfo is string && data.clinicInfo.size() <= 600)) &&
+             (!('setupCompleted' in data) || data.setupCompleted is bool) &&
+             (!('driveConnected' in data) || data.driveConnected is bool) &&
+             (!('driveAccountEmail' in data) || (data.driveAccountEmail is string && data.driveAccountEmail.size() <= 120)) &&
+             (!('driveFolderName' in data) || (data.driveFolderName is string && data.driveFolderName.size() <= 160)) &&
+             (!('driveLastBackupAt' in data) || (data.driveLastBackupAt is string && data.driveLastBackupAt.size() <= 64)) &&
+             (!('autoBackupEnabled' in data) || data.autoBackupEnabled is bool) &&
+             (!('whatsappEnabled' in data) || data.whatsappEnabled is bool) &&
+             (!('whatsappApiKey' in data) || (data.whatsappApiKey is string && data.whatsappApiKey.size() <= 200)) &&
+             (!('voiceAlertsEnabled' in data) || data.voiceAlertsEnabled is bool) &&
+             (!('themeId' in data) || data.themeId in ['teal', 'chocolate-citrus', 'modern-vibrant', 'gold-navy']) &&
+             data.minAdvanceInr is int && data.minAdvanceInr >= 0 && data.minAdvanceInr <= 50000 &&
+             data.dailyCapacity is int && data.dailyCapacity >= 1 && data.dailyCapacity <= 500 &&
+             data.sundayClosed is bool &&
+             isValidClinicLiveStatus(data);
+    }
+
+    function isValidDoctorProfile(data, clinicId) {
+      return data.clinicId == clinicId &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.specialization is string && data.specialization.size() >= 2 && data.specialization.size() <= 80 &&
+             data.active is bool &&
+             data.workingDays is list && data.workingDays.size() <= 7 &&
+             data.workingDays.hasOnly([0, 1, 2, 3, 4, 5, 6]) &&
+             data.startTime is string && data.startTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+             data.endTime is string && data.endTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+             data.startTime < data.endTime &&
+             (!('doctorId' in data) || (data.doctorId is string && data.doctorId.size() >= 1 && data.doctorId.size() <= 64)) &&
+             (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 120)) &&
+             (!('designation' in data) || (data.designation is string && data.designation.size() <= 80)) &&
+             (!('qualification' in data) || (data.qualification is string && data.qualification.size() <= 120)) &&
+             (!('contactNumber' in data) || (data.contactNumber is string && data.contactNumber.size() <= 24)) &&
+             (!('photoImageData' in data) || isValidImageDataUrl(data.photoImageData, 450000)) &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 400)) &&
+             (!('isRemoved' in data) || data.isRemoved is bool) &&
+             (!('removedAt' in data) || (data.removedAt is string && data.removedAt.size() <= 32)) &&
+             (!('currentLocationStatus' in data) ||
+              data.currentLocationStatus in ['IN_CLINIC', 'IN_TOWN', 'AVAILABLE_FOR_BOOKINGS', 'OUT_OF_TOWN', 'UNAVAILABLE', 'ON_LEAVE', 'TEMPORARILY_UNAVAILABLE', 'NOT_UPDATED']) &&
+             (!('consultationStatus' in data) ||
+              data.consultationStatus in ['NOT_STARTED', 'IN_PROGRESS', 'PAUSED', 'FINISHED']) &&
+             (!('activeOperatingDate' in data) || (data.activeOperatingDate == '' || isValidDateKey(data.activeOperatingDate))) &&
+             (!('currentQueueNumber' in data) || (data.currentQueueNumber is int && data.currentQueueNumber >= 0 && data.currentQueueNumber <= 10000)) &&
+             (!('currentAppointmentId' in data) || (data.currentAppointmentId is string && data.currentAppointmentId.size() <= 128)) &&
+             (!('extendedHoursNote' in data) || (data.extendedHoursNote is string && data.extendedHoursNote.size() <= 120)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidReceptionistProfile(data, clinicId) {
+      return data.clinicId == clinicId &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.active is bool &&
+             (!('receptionistId' in data) || (data.receptionistId is string && data.receptionistId.size() >= 1 && data.receptionistId.size() <= 64)) &&
+             (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 120)) &&
+             (!('contactNumber' in data) || (data.contactNumber is string && data.contactNumber.size() <= 24)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAvailabilityPlan(data, clinicId, dateKey) {
+      return data.clinicId == clinicId &&
+             data.dateKey == dateKey &&
+             isValidDateKey(data.dateKey) &&
+             isValidAvailabilityStatusValue(data.status) &&
+             data.returnDate is string && (data.returnDate == '' || isValidDateKey(data.returnDate)) &&
+             data.planGroupId is string && data.planGroupId.size() <= 64 &&
+             data.note is string && data.note.size() <= 200 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDoctorAvailabilityPlan(data, clinicId, availId) {
+      return data.clinicId == clinicId &&
+             isValidId(data.doctorId) &&
+             isValidDateKey(data.dateKey) &&
+             availId == (data.doctorId + '__' + data.dateKey) &&
+             isValidAvailabilityStatusValue(data.status) &&
+             data.returnDate is string && (data.returnDate == '' || isValidDateKey(data.returnDate)) &&
+             data.planGroupId is string && data.planGroupId.size() <= 64 &&
+             data.note is string && data.note.size() <= 200 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidQueueCounter(data, clinicId, dateKey) {
+      return data.clinicId == clinicId &&
+             data.dateKey == dateKey &&
+             isValidDateKey(data.dateKey) &&
+             data.lastQueueNumber is int && data.lastQueueNumber >= 1 && data.lastQueueNumber <= 10000 &&
+             isValidId(data.lastAppointmentId) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isDateOpenForOnline(clinicId, dateKey) {
+      return !exists(/databases/$(database)/documents/clinics/$(clinicId)/availability/$(dateKey)) ||
+             isBookableStatusValue(get(/databases/$(database)/documents/clinics/$(clinicId)/availability/$(dateKey)).data.status);
+    }
+
+    function isDoctorDateOpenForOnline(clinicId, doctorId, dateKey) {
+      return isDateOpenForOnline(clinicId, dateKey) &&
+             (!exists(/databases/$(database)/documents/clinics/$(clinicId)/doctorAvailability/$(doctorId + '__' + dateKey)) ||
+              isBookableStatusValue(get(/databases/$(database)/documents/clinics/$(clinicId)/doctorAvailability/$(doctorId + '__' + dateKey)).data.status));
+    }
+
+    function isValidIdempotencyRecord(data, clinicId) {
+      return data.clinicId == clinicId &&
+             isValidDateKey(data.dateKey) &&
+             isValidId(data.appointmentId) &&
+             data.queueNumber is int && data.queueNumber >= 1 && data.queueNumber <= 10000 &&
+             data.bookedByUid is string && data.bookedByUid == request.auth.uid &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAppointmentPaymentFields(data) {
+      return data.paymentStatus in ['PENDING', 'INITIATED', 'VERIFIED', 'NOT_RECEIVED', 'REFUNDED', 'REVERSED'] &&
+             data.paymentMethod in ['NONE', 'UPI', 'CASH'] &&
+             data.paidAmountInr is int && data.paidAmountInr >= 0 && data.paidAmountInr <= 50000 &&
+             (!('refundedAmountInr' in data) || (data.refundedAmountInr is int && data.refundedAmountInr >= 0 && data.refundedAmountInr <= 50000)) &&
+             (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 80)) &&
+             (!('paymentUpdatedByUid' in data) || (data.paymentUpdatedByUid is string && data.paymentUpdatedByUid.size() <= 128)) &&
+             (!('paymentUpdatedAt' in data) || data.paymentUpdatedAt == null || isValidTimestamp(data.paymentUpdatedAt));
+    }
+
+    function isValidAppointment(data, clinicId) {
+      return data.clinicId == clinicId &&
+             data.bookedByUid is string && data.bookedByUid.size() >= 1 && data.bookedByUid.size() <= 128 &&
+             isValidUidList(data.staffUids, 50) &&
+             isValidDateKey(data.operatingDate) &&
+             data.queueNumber is int && data.queueNumber >= 1 && data.queueNumber <= 10000 &&
+             data.bookingRef is string && data.bookingRef.size() >= 6 && data.bookingRef.size() <= 32 &&
+             data.bookingSource in ['ONLINE', 'WALK_IN'] &&
+             data.patientName is string && data.patientName.size() >= 2 && data.patientName.size() <= 80 &&
+             data.mobileNumber is string && data.mobileNumber.size() == 10 && data.mobileNumber.matches('^[6-9][0-9]{9}$') &&
+             data.villageOrTown is string && data.villageOrTown.size() >= 2 && data.villageOrTown.size() <= 80 &&
+             data.mobileOwnership in ['PATIENT_OWN', 'FAMILY_MEMBER'] &&
+             data.queueStatus in ['WAITING', 'IN_CONSULTATION', 'COMPLETED', 'ABSENT', 'CANCELLED'] &&
+             isValidAppointmentPaymentFields(data) &&
+             data.advanceAmountInr is int && data.advanceAmountInr >= 0 && data.advanceAmountInr <= 50000 &&
+             (!('calledAt' in data) || data.calledAt == null || isValidTimestamp(data.calledAt)) &&
+             (!('startedAt' in data) || data.startedAt == null || isValidTimestamp(data.startedAt)) &&
+             (!('completedAt' in data) || data.completedAt == null || isValidTimestamp(data.completedAt)) &&
+             (!('cancelledAt' in data) || data.cancelledAt == null || isValidTimestamp(data.cancelledAt)) &&
+             (!('queueLabel' in data) || (data.queueLabel is string && data.queueLabel.size() <= 64)) &&
+             (!('doctorId' in data) || (data.doctorId is string && data.doctorId.size() <= 128)) &&
+             (!('doctorName' in data) || (data.doctorName is string && data.doctorName.size() <= 80)) &&
+             (!('doctorSpecialization' in data) || (data.doctorSpecialization is string && data.doctorSpecialization.size() <= 80)) &&
+             (!('doctorUid' in data) || (data.doctorUid is string && data.doctorUid.size() <= 128)) &&
+             (!('lastVoiceAlertAt' in data) || data.lastVoiceAlertAt == null || isValidTimestamp(data.lastVoiceAlertAt)) &&
+             (!('voiceAlertPosition' in data) || (data.voiceAlertPosition is int && data.voiceAlertPosition >= 0 && data.voiceAlertPosition <= 10)) &&
+             (!('voiceAlertEventId' in data) || (data.voiceAlertEventId is string && data.voiceAlertEventId.size() <= 160)) &&
+             data.arrived is bool &&
+             data.emergencyPriority is bool &&
+             data.absentReturnPriority is bool &&
+             data.overrideUsed is bool &&
+             data.overrideType in ['NONE', 'WEEKDAY_CAPACITY', 'SUNDAY_HOLIDAY', 'OUT_OF_TOWN_EXCEPTION'] &&
+             data.overrideReason is string && data.overrideReason.size() <= 200 &&
+             (!data.overrideUsed || (data.overrideType != 'NONE' && data.overrideReason.size() >= 3)) &&
+             data.overrideByUid is string && data.overrideByUid.size() <= 128 &&
+             isValidId(data.idempotencyKey) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAuditLog(data, clinicId) {
+      return data.clinicId == clinicId &&
+             isValidUidList(data.staffUids, 50) &&
+             data.actorUid == request.auth.uid &&
+             data.actorRole in ['DOCTOR', 'RECEPTIONIST', 'ADMIN', 'OWNER', 'PATIENT'] &&
+             data.action is string && data.action.size() >= 3 && data.action.size() <= 64 &&
+             data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+             data.details is string && data.details.size() >= 1 && data.details.size() <= 300 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- COLLECTION RULES ---
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if isBootstrappedAdmin() && isValidId(userId);
+    }
+
+    function canUpdateClinicDoc(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return ((request.auth.uid in prev.doctorUids || prev.ownerUid == request.auth.uid) &&
+              changed.hasOnly([
+                'doctorLocationStatus', 'consultationStatus', 'activeOperatingDate',
+                'currentQueueNumber', 'currentAppointmentId', 'extendedHoursNote', 'updatedAt'
+              ]) &&
+              isValidClinicLiveStatus(data)) ||
+             ((prev.ownerUid == request.auth.uid || isAdminFast()) &&
+              changed.hasOnly([
+                'staffUids', 'doctorUids', 'receptionistUids', 'active',
+                'clinicName', 'townOrCity', 'doctorName', 'doctorSpecialization',
+                'upiId', 'upiPayeeName', 'upiQrImageData', 'logoImageData',
+                'address', 'contactNumber', 'whatsappNumber', 'email',
+                'workingDays', 'workingHours', 'clinicInfo', 'setupCompleted',
+                'minAdvanceInr', 'dailyCapacity', 'sundayClosed',
+                'driveConnected', 'driveAccountEmail', 'driveFolderName', 'driveLastBackupAt', 'autoBackupEnabled',
+                'whatsappEnabled', 'whatsappApiKey', 'voiceAlertsEnabled', 'themeId',
+                'doctorLocationStatus', 'consultationStatus', 'activeOperatingDate',
+                'currentQueueNumber', 'currentAppointmentId', 'extendedHoursNote', 'updatedAt'
+              ]) &&
+              isValidClinicUpdate(data, prev));
+    }
+
+    match /clinics/{clinicId} {
+      allow get: if isSignedIn() && isValidId(clinicId) && (
+        existing().active == true ||
+        existing().ownerUid == request.auth.uid ||
+        request.auth.uid in existing().staffUids ||
+        isAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().active == true ||
+        existing().ownerUid == request.auth.uid ||
+        request.auth.uid in existing().staffUids ||
+        isAdmin()
+      );
+
+      allow create: if isSignedIn() &&
+                       isValidId(clinicId) &&
+                       incoming().keys().hasAll([
+                         'ownerUid', 'staffUids', 'doctorUids', 'receptionistUids', 'active',
+                         'clinicName', 'townOrCity', 'doctorName', 'doctorSpecialization',
+                         'upiId', 'upiPayeeName', 'minAdvanceInr', 'dailyCapacity', 'sundayClosed',
+                         'doctorLocationStatus', 'consultationStatus', 'activeOperatingDate',
+                         'currentQueueNumber', 'currentAppointmentId', 'extendedHoursNote',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerUid', 'staffUids', 'doctorUids', 'receptionistUids', 'active',
+                         'clinicName', 'townOrCity', 'doctorName', 'doctorSpecialization',
+                         'upiId', 'upiPayeeName', 'upiQrImageData', 'logoImageData',
+                         'address', 'contactNumber', 'whatsappNumber', 'email',
+                         'workingDays', 'workingHours', 'clinicInfo', 'setupCompleted',
+                         'minAdvanceInr', 'dailyCapacity', 'sundayClosed',
+                         'driveConnected', 'driveAccountEmail', 'driveFolderName', 'driveLastBackupAt', 'autoBackupEnabled',
+                         'whatsappEnabled', 'whatsappApiKey', 'voiceAlertsEnabled', 'themeId',
+                         'doctorLocationStatus', 'consultationStatus', 'activeOperatingDate',
+                         'currentQueueNumber', 'currentAppointmentId', 'extendedHoursNote',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       request.auth.uid in incoming().staffUids &&
+                       isValidClinic(incoming());
+
+      allow update: if isSignedIn() &&
+                       resource != null &&
+                       isValidId(clinicId) &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       canUpdateClinicDoc(incoming(), existing());
+
+      allow delete: if false;
+
+      // --- SUBCOLLECTION: Multi-Doctor Directory & Per-Doctor Live Status ---
+      match /doctors/{doctorId} {
+        allow get, list: if isSignedIn() && (
+          isClinicStaff(clinicId) ||
+          isAdmin() ||
+          (clinicExists(clinicId) && clinicDoc(clinicId).data.active == true && existing().active == true && existing().get('isRemoved', false) != true)
+        );
+
+        allow create: if isSignedIn() && isValidId(doctorId) &&
+          (isClinicOwner(clinicId) || isAdmin()) &&
+          incoming().keys().hasAll(['clinicId','name','specialization','active','workingDays','startTime','endTime','createdAt','updatedAt']) &&
+          incoming().keys().hasOnly([
+            'clinicId','doctorId','uid','email','name','designation','specialization','qualification',
+            'contactNumber','photoImageData','description','active','isRemoved','removedAt','workingDays','startTime','endTime',
+            'currentLocationStatus','consultationStatus','activeOperatingDate',
+            'currentQueueNumber','currentAppointmentId','extendedHoursNote',
+            'createdAt','updatedAt'
+          ]) &&
+          isValidDoctorProfile(incoming(), clinicId);
+
+        allow update: if isSignedIn() && isValidId(doctorId) &&
+          incoming().keys().hasAll(['clinicId','name','specialization','active','workingDays','startTime','endTime','createdAt','updatedAt']) &&
+          incoming().keys().hasOnly([
+            'clinicId','doctorId','uid','email','name','designation','specialization','qualification',
+            'contactNumber','photoImageData','description','active','isRemoved','removedAt','workingDays','startTime','endTime',
+            'currentLocationStatus','consultationStatus','activeOperatingDate',
+            'currentQueueNumber','currentAppointmentId','extendedHoursNote',
+            'createdAt','updatedAt'
+          ]) &&
+          incoming().clinicId == existing().clinicId && existing().clinicId == clinicId &&
+          incoming().createdAt == existing().createdAt &&
+          (!('doctorId' in existing()) || incoming().doctorId == existing().doctorId) &&
+          isValidDoctorProfile(incoming(), clinicId) &&
+          (
+            ((isClinicOwner(clinicId) || isAdmin()) &&
+             incoming().diff(existing()).affectedKeys().hasOnly([
+               'doctorId','uid','email','name','designation','specialization','qualification',
+               'contactNumber','photoImageData','description','active','isRemoved','removedAt','workingDays','startTime','endTime',
+               'currentLocationStatus','consultationStatus','activeOperatingDate',
+               'currentQueueNumber','currentAppointmentId','extendedHoursNote','updatedAt'
+             ])) ||
+            (('uid' in existing()) && existing().uid == request.auth.uid && existing().uid != '' &&
+             incoming().diff(existing()).affectedKeys().hasOnly([
+               'currentLocationStatus','consultationStatus','activeOperatingDate',
+               'currentQueueNumber','currentAppointmentId','extendedHoursNote','updatedAt'
+             ]))
+          );
+
+        allow delete: if isSignedIn() && isValidId(doctorId) && doctorId != 'DR001' && (isClinicOwner(clinicId) || isAdmin());
+      }
+
+      // --- SUBCOLLECTION: Kannada Voice Alert Logs ---
+      match /voiceAlertLogs/{alertId} {
+        allow get, list: if isSignedIn() && (isClinicStaff(clinicId) || isAdmin());
+        allow create: if isSignedIn() && isValidId(alertId) &&
+          (isClinicStaff(clinicId) || isAdmin()) &&
+          incoming().clinicId == clinicId &&
+          incoming().keys().hasAll(['clinicId', 'appointmentId', 'patientName', 'queueLabel', 'announcementText', 'deliveryStatus', 'createdAt']) &&
+          incoming().keys().hasOnly(['clinicId', 'appointmentId', 'doctorId', 'patientName', 'mobileNumber', 'queueNumber', 'queueLabel', 'queuePosition', 'announcementText', 'deliveryStatus', 'audioPlayedLocally', 'fcmDispatched', 'timestamp', 'createdAt']) &&
+          isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Outreach Broadcast Campaigns (Clinic Isolated) ---
+      match /campaigns/{campaignId} {
+        allow get, list: if isSignedIn() && (isClinicStaff(clinicId) || isAdmin());
+        allow create: if isSignedIn() && isValidId(campaignId) &&
+          (isClinicOwner(clinicId) || isClinicStaff(clinicId) || isAdmin()) &&
+          incoming().clinicId == clinicId &&
+          incoming().keys().hasAll(['clinicId', 'campaignType', 'title', 'messageText', 'status', 'sentAt', 'createdAt']) &&
+          incoming().keys().hasOnly(['clinicId', 'campaignType', 'title', 'messageText', 'targetVillage', 'recipientCount', 'status', 'sentAt', 'createdAt']) &&
+          incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 80 &&
+          incoming().messageText is string && incoming().messageText.size() >= 1 && incoming().messageText.size() <= 300 &&
+          isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Patient Directory & Drive Restore Records (Clinic Isolated) ---
+      match /patientDirectory/{recordId} {
+        allow get, list: if isSignedIn() && (isClinicStaff(clinicId) || isAdmin());
+        allow create, update: if isSignedIn() && isValidId(recordId) &&
+          (isClinicOwner(clinicId) || isClinicStaff(clinicId) || isAdmin()) &&
+          incoming().clinicId == clinicId &&
+          incoming().keys().hasAll(['clinicId', 'patientId', 'name', 'mobileNumber', 'updatedAt']) &&
+          incoming().keys().hasOnly(['clinicId', 'patientId', 'name', 'mobileNumber', 'village', 'registrationDate', 'lastVisitDate', 'whatsappConsent', 'whatsappConsentDate', 'recordStatus', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().updatedAt);
+        allow delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Patient Push Device Tokens (Own-Device Restricted) ---
+      match /patientTokens/{userId} {
+        allow get: if isSignedIn() && isValidId(userId) &&
+          (request.auth.uid == userId || isClinicStaff(clinicId) || isAdmin());
+        allow list: if isSignedIn() && (isClinicStaff(clinicId) || isAdmin());
+        allow create, update: if isSignedIn() && isValidId(userId) &&
+          request.auth.uid == userId &&
+          clinicExists(clinicId) &&
+          incoming().clinicId == clinicId &&
+          incoming().uid == request.auth.uid &&
+          incoming().keys().hasAll(['clinicId', 'uid', 'fcmToken', 'notificationsPermitted', 'updatedAt']) &&
+          incoming().keys().hasOnly(['clinicId', 'uid', 'fcmToken', 'notificationsPermitted', 'platform', 'updatedAt']) &&
+          incoming().fcmToken is string && incoming().fcmToken.size() >= 10 && incoming().fcmToken.size() <= 512 &&
+          incoming().notificationsPermitted is bool &&
+          isValidTimestamp(incoming().updatedAt);
+        allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      }
+
+      // --- SUBCOLLECTION: Receptionist Directory ---
+      match /receptionists/{receptionistId} {
+        allow get, list: if isSignedIn() && (isClinicStaff(clinicId) || isAdmin());
+
+        allow create: if isSignedIn() && isValidId(receptionistId) &&
+          (isClinicOwner(clinicId) || isAdmin()) &&
+          incoming().keys().hasAll(['clinicId','name','active','createdAt','updatedAt']) &&
+          incoming().keys().hasOnly(['clinicId','receptionistId','uid','name','email','contactNumber','active','createdAt','updatedAt']) &&
+          isValidReceptionistProfile(incoming(), clinicId);
+
+        allow update: if isSignedIn() && isValidId(receptionistId) &&
+          (isClinicOwner(clinicId) || isAdmin()) &&
+          incoming().clinicId == existing().clinicId && existing().clinicId == clinicId &&
+          incoming().createdAt == existing().createdAt &&
+          (!('receptionistId' in existing()) || incoming().receptionistId == existing().receptionistId) &&
+          isValidReceptionistProfile(incoming(), clinicId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['uid','name','email','contactNumber','active','updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Per-Doctor Date-Specific Future Availability ---
+      match /doctorAvailability/{availId} {
+        allow get: if isSignedIn() && isValidId(availId) && (resource == null || existing().clinicId == clinicId);
+        allow list: if isSignedIn() && existing().clinicId == clinicId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(availId) &&
+                         incoming().keys().hasAll([
+                           'clinicId', 'doctorId', 'dateKey', 'status', 'returnDate',
+                           'planGroupId', 'note', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'clinicId', 'doctorId', 'dateKey', 'status', 'returnDate',
+                           'planGroupId', 'note', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidDoctorAvailabilityPlan(incoming(), clinicId, availId) &&
+                         (isClinicOwner(clinicId) || isAdmin() || isLinkedDoctor(clinicId, incoming().doctorId));
+
+        allow update: if isSignedIn() &&
+                         resource != null &&
+                         isValidId(availId) &&
+                         isValidDoctorAvailabilityPlan(incoming(), clinicId, availId) &&
+                         incoming().clinicId == existing().clinicId &&
+                         incoming().doctorId == existing().doctorId &&
+                         incoming().dateKey == existing().dateKey &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'returnDate', 'planGroupId', 'note', 'updatedByUid', 'updatedAt'
+                         ]) &&
+                         (isClinicOwner(clinicId) || isAdmin() || isLinkedDoctor(clinicId, existing().doctorId));
+
+        allow delete: if isSignedIn() &&
+                         isValidId(availId) &&
+                         resource != null &&
+                         (isClinicOwner(clinicId) || isAdmin() || isLinkedDoctor(clinicId, existing().doctorId));
+      }
+
+      // --- LEGACY SUBCOLLECTION: Clinic-Wide Availability (Preserved for Backward Compatibility) ---
+      match /availability/{dateKey} {
+        allow get: if isSignedIn() && isValidDateKey(dateKey) && (resource == null || existing().clinicId == clinicId);
+        allow list: if isSignedIn() && existing().clinicId == clinicId;
+
+        allow create: if isSignedIn() &&
+                         isValidDateKey(dateKey) &&
+                         incoming().keys().hasAll([
+                           'clinicId', 'dateKey', 'status', 'returnDate', 'planGroupId',
+                           'note', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'clinicId', 'dateKey', 'status', 'returnDate', 'planGroupId',
+                           'note', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidAvailabilityPlan(incoming(), clinicId, dateKey) &&
+                         (isClinicDoctor(clinicId) || isAdmin());
+
+        allow update: if isSignedIn() &&
+                         resource != null &&
+                         isValidDateKey(dateKey) &&
+                         isValidAvailabilityPlan(incoming(), clinicId, dateKey) &&
+                         incoming().clinicId == existing().clinicId &&
+                         incoming().dateKey == existing().dateKey &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'returnDate', 'planGroupId', 'note', 'updatedByUid', 'updatedAt'
+                         ]) &&
+                         (isClinicDoctor(clinicId) || isAdmin());
+
+        allow delete: if isSignedIn() &&
+                         isValidDateKey(dateKey) &&
+                         (isClinicDoctor(clinicId) || isAdmin());
+      }
+
+      // --- SUBCOLLECTION: Atomic Unified Queue Counters ---
+      match /queueCounters/{dateKey} {
+        allow get: if isSignedIn() && isValidDateKey(dateKey) && clinicExists(clinicId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidDateKey(dateKey) &&
+                         incoming().keys().hasAll(['clinicId', 'dateKey', 'lastQueueNumber', 'lastAppointmentId', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['clinicId', 'dateKey', 'lastQueueNumber', 'lastAppointmentId', 'updatedAt']) &&
+                         incoming().lastQueueNumber == 1 &&
+                         isValidQueueCounter(incoming(), clinicId, dateKey) &&
+                         clinicExists(clinicId) &&
+                         existsAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().lastAppointmentId)) &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().lastAppointmentId)).data.queueNumber == 1 &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().lastAppointmentId)).data.operatingDate == dateKey;
+
+        allow update: if isSignedIn() &&
+                         resource != null &&
+                         isValidDateKey(dateKey) &&
+                         isValidQueueCounter(incoming(), clinicId, dateKey) &&
+                         incoming().clinicId == existing().clinicId &&
+                         incoming().dateKey == existing().dateKey &&
+                         incoming().lastQueueNumber == existing().lastQueueNumber + 1 &&
+                         incoming().lastAppointmentId != existing().lastAppointmentId &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['lastQueueNumber', 'lastAppointmentId', 'updatedAt']) &&
+                         clinicExists(clinicId) &&
+                         existsAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().lastAppointmentId)) &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().lastAppointmentId)).data.queueNumber == incoming().lastQueueNumber &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().lastAppointmentId)).data.operatingDate == dateKey;
+
+        allow delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Idempotency Anti-Duplicate Guard ---
+      match /idempotency/{idempotencyKey} {
+        allow get: if isSignedIn() && isValidId(idempotencyKey) && (
+          resource == null ||
+          existing().bookedByUid == request.auth.uid ||
+          isClinicStaff(clinicId) ||
+          isAdmin()
+        );
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(idempotencyKey) &&
+                         incoming().keys().hasAll([
+                           'clinicId', 'dateKey', 'appointmentId', 'queueNumber', 'bookedByUid', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'clinicId', 'dateKey', 'appointmentId', 'queueNumber', 'bookedByUid', 'createdAt'
+                         ]) &&
+                         isValidIdempotencyRecord(incoming(), clinicId) &&
+                         clinicExists(clinicId) &&
+                         existsAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().appointmentId)) &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().appointmentId)).data.idempotencyKey == idempotencyKey &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().appointmentId)).data.queueNumber == incoming().queueNumber &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/appointments/$(incoming().appointmentId)).data.operatingDate == incoming().dateKey;
+
+        allow update, delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Authoritative Appointments (PII Isolated & Doctor Isolated) ---
+      match /appointments/{appointmentId} {
+        allow get: if isSignedIn() && isValidId(appointmentId) && (
+          existing().bookedByUid == request.auth.uid ||
+          isOwnerFast(clinicId) ||
+          isReceptionistRoleFast(clinicId) ||
+          isAdminFast() ||
+          (existing().get('doctorUid', '') == request.auth.uid && existing().get('doctorUid', '') != '') ||
+          (existing().get('doctorId', '') == '' && (request.auth.uid in existing().staffUids))
+        );
+
+        allow list: if isSignedIn() && (
+          existing().bookedByUid == request.auth.uid ||
+          isOwnerFast(clinicId) ||
+          isReceptionistRoleFast(clinicId) ||
+          isAdminFast() ||
+          (existing().get('doctorUid', '') == request.auth.uid && existing().get('doctorUid', '') != '') ||
+          (existing().get('doctorId', '') == '' && (request.auth.uid in existing().staffUids))
+        );
+
+        allow create: if isSignedIn() &&
+                         isValidId(appointmentId) &&
+                         incoming().keys().hasAll([
+                           'clinicId', 'bookedByUid', 'staffUids', 'operatingDate', 'queueNumber',
+                           'bookingRef', 'bookingSource', 'patientName', 'mobileNumber', 'villageOrTown',
+                           'mobileOwnership', 'queueStatus', 'paymentStatus', 'paymentMethod',
+                           'advanceAmountInr', 'paidAmountInr', 'arrived', 'emergencyPriority',
+                           'absentReturnPriority', 'overrideUsed', 'overrideType', 'overrideReason',
+                           'overrideByUid', 'idempotencyKey', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'clinicId', 'bookedByUid', 'staffUids', 'operatingDate', 'queueNumber',
+                           'queueLabel', 'doctorId', 'doctorName', 'doctorSpecialization', 'doctorUid',
+                           'bookingRef', 'bookingSource', 'patientName', 'mobileNumber', 'villageOrTown',
+                           'mobileOwnership', 'queueStatus', 'paymentStatus', 'paymentMethod',
+                           'advanceAmountInr', 'paidAmountInr', 'refundedAmountInr', 'paymentReference',
+                           'arrived', 'emergencyPriority', 'absentReturnPriority',
+                           'overrideUsed', 'overrideType', 'overrideReason', 'overrideByUid',
+                           'idempotencyKey', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidAppointment(incoming(), clinicId) &&
+                         incoming().bookedByUid == request.auth.uid &&
+                         incoming().queueStatus == 'WAITING' &&
+                         clinicExists(clinicId) &&
+                         clinicDoc(clinicId).data.active == true &&
+                         incoming().staffUids == clinicDoc(clinicId).data.staffUids &&
+                         incoming().advanceAmountInr == clinicDoc(clinicId).data.minAdvanceInr &&
+                         // Strict transactional binding to atomic queue counter
+                         existsAfter(/databases/$(database)/documents/clinics/$(clinicId)/queueCounters/$(incoming().operatingDate)) &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/queueCounters/$(incoming().operatingDate)).data.lastQueueNumber == incoming().queueNumber &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/queueCounters/$(incoming().operatingDate)).data.lastAppointmentId == appointmentId &&
+                         // Strict transactional binding to anti-duplicate idempotency guard
+                         existsAfter(/databases/$(database)/documents/clinics/$(clinicId)/idempotency/$(incoming().idempotencyKey)) &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/idempotency/$(incoming().idempotencyKey)).data.appointmentId == appointmentId &&
+                         getAfter(/databases/$(database)/documents/clinics/$(clinicId)/idempotency/$(incoming().idempotencyKey)).data.queueNumber == incoming().queueNumber &&
+                         (
+                           (incoming().bookingSource == 'ONLINE' &&
+                            incoming().queueNumber <= clinicDoc(clinicId).data.dailyCapacity &&
+                            (incoming().get('doctorId', '') == ''
+                              ? isDateOpenForOnline(clinicId, incoming().operatingDate)
+                              : isDoctorDateOpenForOnline(clinicId, incoming().doctorId, incoming().operatingDate)) &&
+                            incoming().paymentStatus in ['PENDING', 'INITIATED'] &&
+                            incoming().paidAmountInr == 0 &&
+                            incoming().arrived == false &&
+                            incoming().emergencyPriority == false &&
+                            incoming().absentReturnPriority == false &&
+                            incoming().overrideUsed == false &&
+                            incoming().overrideType == 'NONE') ||
+                           (incoming().bookingSource == 'WALK_IN' &&
+                            (isReceptionistRoleFast(clinicId) || isAdminFast()) &&
+                            (incoming().queueNumber <= clinicDoc(clinicId).data.dailyCapacity || incoming().overrideUsed == true) &&
+                            (!incoming().overrideUsed || incoming().overrideByUid == request.auth.uid))
+                         );
+
+        allow update: if isSignedIn() &&
+                         resource != null &&
+                         isValidId(appointmentId) &&
+                         incoming().clinicId == existing().clinicId &&
+                         incoming().bookedByUid == existing().bookedByUid &&
+                         incoming().staffUids == existing().staffUids &&
+                         incoming().operatingDate == existing().operatingDate &&
+                         incoming().queueNumber == existing().queueNumber &&
+                         incoming().bookingRef == existing().bookingRef &&
+                         incoming().bookingSource == existing().bookingSource &&
+                         incoming().idempotencyKey == existing().idempotencyKey &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         (
+                           // Patient actions (UPI initiated or cancel waiting)
+                           (existing().bookedByUid == request.auth.uid &&
+                            (
+                              (!(existing().queueStatus in ['COMPLETED', 'CANCELLED']) &&
+                               existing().paymentStatus == 'PENDING' &&
+                               incoming().paymentStatus == 'INITIATED' &&
+                               incoming().paymentMethod == 'UPI' &&
+                               incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentMethod', 'updatedAt'])) ||
+                              (existing().queueStatus == 'WAITING' &&
+                               incoming().queueStatus == 'CANCELLED' &&
+                               (!('cancelledAt' in incoming()) || incoming().cancelledAt == null || isValidTimestamp(incoming().cancelledAt)) &&
+                               incoming().diff(existing()).affectedKeys().hasOnly(['queueStatus', 'cancelledAt', 'updatedAt']))
+                            )) ||
+                           // Action 3a: Doctor clinical & queue lifecycle controls (isolated to own assigned doctor unless Owner)
+                           (!(existing().queueStatus in ['COMPLETED', 'CANCELLED']) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'queueStatus', 'arrived', 'emergencyPriority', 'absentReturnPriority',
+                              'calledAt', 'startedAt', 'completedAt', 'lastVoiceAlertAt', 'voiceAlertPosition', 'voiceAlertEventId', 'updatedAt'
+                            ]) &&
+                            (isOwnerFast(clinicId) ||
+                             (existing().get('doctorId', '') == '' && isDoctorRoleFast(clinicId)) ||
+                             (existing().get('doctorId', '') != '' && isLinkedDoctorFast(clinicId, existing().doctorId))) &&
+                            incoming().queueStatus in ['WAITING', 'IN_CONSULTATION', 'COMPLETED', 'ABSENT', 'CANCELLED'] &&
+                            incoming().arrived is bool &&
+                            incoming().emergencyPriority is bool &&
+                            incoming().absentReturnPriority is bool &&
+                            (!('calledAt' in incoming()) || incoming().calledAt == null || isValidTimestamp(incoming().calledAt)) &&
+                            (!('startedAt' in incoming()) || incoming().startedAt == null || isValidTimestamp(incoming().startedAt)) &&
+                            (!('completedAt' in incoming()) || incoming().completedAt == null || isValidTimestamp(incoming().completedAt))) ||
+                           // Action 3b & 4: Receptionist arrival, payment verification & post-completion refund reconciliation
+                           (isReceptionistRoleFast(clinicId) &&
+                            isValidAppointmentPaymentFields(incoming()) &&
+                            (
+                              (!(existing().queueStatus in ['COMPLETED', 'CANCELLED']) &&
+                               (incoming().queueStatus == existing().queueStatus ||
+                                (existing().queueStatus in ['WAITING', 'ABSENT'] &&
+                                 incoming().queueStatus in ['WAITING', 'ABSENT'])) &&
+                               incoming().arrived is bool &&
+                               incoming().absentReturnPriority is bool &&
+                               incoming().diff(existing()).affectedKeys().hasOnly([
+                                 'queueStatus', 'paymentStatus', 'paymentMethod', 'paidAmountInr',
+                                 'refundedAmountInr', 'paymentReference', 'paymentUpdatedAt', 'paymentUpdatedByUid',
+                                 'arrived', 'absentReturnPriority', 'updatedAt'
+                               ])) ||
+                              (existing().queueStatus in ['COMPLETED', 'CANCELLED'] &&
+                               incoming().queueStatus == existing().queueStatus &&
+                               incoming().diff(existing()).affectedKeys().hasOnly([
+                                 'paymentStatus', 'paymentMethod', 'paidAmountInr',
+                                 'refundedAmountInr', 'paymentReference', 'paymentUpdatedAt', 'paymentUpdatedByUid',
+                                 'updatedAt'
+                               ]))
+                            )) ||
+                           // Admin escape hatch
+                           isAdminFast()
+                         );
+
+        // Historical patient records must never be deleted
+        allow delete: if false;
+      }
+
+      // --- SUBCOLLECTION: Immutable Audit Logs ---
+      match /auditLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(logId) && (
+          isClinicStaff(clinicId) || request.auth.uid in existing().staffUids || isAdminFast()
+        );
+        allow list: if isSignedIn() && (
+          isClinicStaff(clinicId) || request.auth.uid in existing().staffUids || isAdminFast()
+        );
+
+        allow create: if isSignedIn() &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll([
+                           'clinicId', 'staffUids', 'actorUid', 'actorRole', 'action',
+                           'targetId', 'details', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'clinicId', 'staffUids', 'actorUid', 'actorRole', 'action',
+                           'targetId', 'details', 'fromDoctorId', 'toDoctorId',
+                           'fromOperatingDate', 'toOperatingDate', 'fromQueueLabel', 'toQueueLabel',
+                           'createdAt'
+                         ]) &&
+                         isValidAuditLog(incoming(), clinicId) &&
+                         clinicExists(clinicId) &&
+                         (request.auth.uid in clinicDoc(clinicId).data.staffUids || isOwnerFast(clinicId) || isAdminFast());
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+name = "clinicqueue-licensed-clinic-api"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+CLINIC_PROJECT_ID = "gen-lang-client-0473210133"
+FIRESTORE_DATABASE_ID = "ai-studio-android-clinicqu-d90fe0ba-7acf-428e-ac17-bb65b0b1aa0f"
+MASTER_LICENSE_API_URL = "https://clinicqueue-license-api.billionscapital369.workers.dev"
+ALLOWED_PWA_ORIGIN = "https://gen-lang-client-0473210133.web.app"
+
+# Secrets are configured with: wrangler secret put FIREBASE_SERVICE_ACCOUNT_JSON
+# Never commit service-account credentials or private keys.
