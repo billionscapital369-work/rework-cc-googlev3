@@ -98,3 +98,32 @@ The `patientTokens` collection is security-sensitive and must not be copied or d
 The initial D1 schema includes candidate tables for most listed operational collections, but a table's existence is not proof that its source fields, nullability, enum semantics, ordering, or lifecycle match. `appointment_reassignments` and `daily_register_closures` also require source-path and data-model confirmation; do not infer their source records from similarly named audit events.
 
 **Conclusion:** the current migrator is materially incomplete relative to the app's Firestore runtime and security-rule collection surface. Do not implement the exporter against the current three-array clinic contract yet. First establish a complete source-to-target field mapping for every collection, including receptionist records and operational state, then add fixture coverage for populated and empty collections. No production data has been accessed or changed in this audit.
+
+### Receptionist and availability mapping audit (2026-12-18)
+
+#### Receptionists
+
+The source is `clinics/{clinicId}/receptionists/{receptionistId}`. The application writes the following fields in `saveReceptionist()`:
+
+- `clinicId`, `receptionistId`, `uid`, `name`, `email`, `contactNumber`, `active`
+- `createdAt` is set on document creation and retained on updates.
+- `updatedAt` is set on create and every update.
+
+The Firestore rules require `clinicId`, `name`, `active`, `createdAt`, and `updatedAt`, and validate the timestamp values. This provides a source for both D1 NOT NULL timestamp columns. The target `receptionists` table has matching columns for the profile fields and a clinic-scoped primary key. A future converter can map the Firestore document ID to D1 `id`, while preserving the explicit `receptionistId` field; it must not assume those two identifiers are interchangeable.
+
+The current migrator does not yet validate or insert receptionist records. The application subscription also normalizes some missing optional fields for display; those UI fallbacks must not be copied into the migration because they are not source values.
+
+#### Doctor-specific availability
+
+The source is `clinics/{clinicId}/doctorAvailability/{availId}`. Firestore rules define the document ID as `{doctorId}__{dateKey}` and require:
+
+- `clinicId`, `doctorId`, `dateKey`, `status`, `returnDate`, `planGroupId`, `note`, `updatedByUid`
+- `createdAt` and `updatedAt`
+
+The D1 target `doctor_availability_plans` has corresponding business fields and requires both timestamps. However, the inspected `saveDoctorAvailabilityPlanRange()` Firestore write currently sets `updatedAt` but does not set `createdAt`. The rules require `createdAt` on create, so this write path and the persisted production document shape must be reconciled before migration. Do not manufacture a creation timestamp in the exporter. The app's read mapping also does not expose timestamps, which is not evidence that they are absent from stored documents.
+
+#### Legacy clinic-wide availability
+
+The source is `clinics/{clinicId}/availability/{dateKey}`, explicitly labeled legacy/backward-compatible in Firestore rules. The app reads this collection and the D1 schema has a separate `clinic_availability_plans` table. Preserve it as a distinct collection; do not merge it with doctor-specific availability or discard it because it is labeled legacy. The source rule contract requires the clinic/date/status/return/group/note/updater fields and both timestamps. The application read mapping omits timestamp fields, so the actual write paths and historical stored documents still need inspection before the exporter contract is finalized.
+
+**Implementation decision:** receptionist mapping is structurally feasible but still needs validator, insert logic, and tests. Availability migration remains blocked pending verification of actual create/update paths and timestamp presence in existing records. No Firestore production documents were queried or modified; this audit is based on repository source and security rules only.
