@@ -1,62 +1,66 @@
 # Firebase to Cloudflare Data Migration Guide
 
-## 1. Migration Strategy & Non-Destructive Principles
+## 1. Non-destructive migration principles
 
-The migration of clinic data from Firebase Firestore to Cloudflare D1 is executed with non-destructive, verifiable tooling:
-- **No In-Place Modification**: Existing Firestore databases remain online and unaltered.
-- **Dry-Run by Default**: The migration tool runs in read-only validation mode unless explicitly invoked with `--execute`.
-- **Integrity Checksums**: SHA-256 hashes are computed for each record to verify exact correspondence between Firestore documents and D1 rows.
-- **Zero Data Loss Guarantee**: Unmapped fields and schema violations are logged to an audit report prior to database insertion.
+- Firebase remains the production source of truth until an explicitly approved cutover.
+- Do not modify or delete Firebase source records during export or migration.
+- The D1 migrator is intended to default to dry-run; never use `--execute` until export completeness, schema compatibility, and reconciliation have been independently verified.
+- Never place service-account credentials, private keys, user passwords, or exported personal data in Git or chat.
+- A successful parser run is not proof of a complete export or zero data loss.
 
----
+## 2. Migrator input contract (not a native Firestore export)
 
-## 2. Migration Tool (`firestore-to-d1-migrator.js`)
+The current `cloudflare-prototype/scripts/firestore-to-d1-migrator.js` consumes an application-level JavaScript object with these required top-level arrays:
 
-The migration engine is implemented in `cloudflare-prototype/scripts/firestore-to-d1-migrator.js`.
+- `platformAdmins`
+- `authUsers` (the migrator also accepts `users` as an alternate property)
+- `clinics`
 
-### 2.1 Schema Mapping Matrix
+Each clinic object must include explicit arrays for:
 
-| Firestore Source Path | D1 Destination Table | Transformations & Validations |
-| :--- | :--- | :--- |
-| `clinics/{clinicId}` | `clinics` | Theme validated to allowed set; numeric limits checked on `minAdvanceInr` & `dailyCapacity`. |
-| `clinics/{clinicId}` (`upiQrImageData`, `logoImageData`) | `clinic_media` | Base64 image payloads extracted to dedicated media table to prevent row bloat. |
-| `clinics/{clinicId}/doctors/{docId}` | `doctors` | Working days normalized to JSON string; location/consultation statuses validated. |
-| `clinics/{clinicId}/doctors/{docId}` (`photoImageData`) | `clinic_media` | Doctor photos normalized into `clinic_media`. |
-| `clinics/{clinicId}/appointments/{apptId}` | `appointments` | Date validated against `YYYY-MM-DD`; mobile ownership mapped to `'PATIENT_OWN' \| 'FAMILY_MEMBER'`. |
-| `clinics/{clinicId}/queueCounters/{dateKey}` | `queue_counters` | Incremental sequence numbers reconciled against appointment records. |
+- `memberships`
+- `doctors`
+- `appointments`
 
----
+An empty collection must be represented as `[]`. Missing, null, or non-array values are rejected. The migrator validates these nested arrays before processing that clinic.
 
-## 3. Step-by-Step Execution Procedure
+**A native Cloud Firestore managed export is not this JSON format.** The command `gcloud firestore export gs://...` creates a managed backup in Cloud Storage; it does not create a single `firestore-export.json` file with the arrays above. Firebase Authentication users are also not part of a Firestore database export.
 
-### Step 1: Export Firestore Dataset
-Export the Firestore collections to JSON using Firebase CLI or Google Cloud Console:
-```bash
-# Export clinic document tree to JSON
-gcloud firestore export gs://<staging-bucket>/clinicqueue-export
-```
+The repository currently has no verified export/conversion program that turns a native Firestore backup plus an Authentication user export into the migrator input contract. Do not pass a managed-export directory or an assumed JSON filename directly to the migrator.
 
-### Step 2: Execute Dry-Run Pre-Validation
-Run the migrator in dry-run mode to inspect data integrity:
-```bash
-node cloudflare-prototype/scripts/firestore-to-d1-migrator.js firestore-export.json
-```
-Review the generated `Migration Report`:
-- Check `report.categories` counts.
-- Inspect `report.errors` (if any records failed schema validation).
-- Verify that `totalMigratedRecords` is `0` (confirming zero writes in dry-run mode).
+## 3. Source collections that require explicit mapping
 
-### Step 3: Production Import Execution
-Apply the validated dataset to Cloudflare D1:
-```bash
-node cloudflare-prototype/scripts/firestore-to-d1-migrator.js firestore-export.json --execute
-```
+The application code currently reads or writes these clinic subcollections, among others:
 
-### Step 4: Checksum Reconciliation
-Compare the source record checksums against destination D1 tables:
-```sql
-SELECT count(*) FROM clinics;
-SELECT count(*) FROM doctors;
-SELECT count(*) FROM appointments;
-```
-Ensure row counts and unique constraint checksums match the migration report.
+- `clinics/{clinicId}/doctors`
+- `clinics/{clinicId}/receptionists`
+- `clinics/{clinicId}/appointments`
+- `clinics/{clinicId}/availability`
+- `clinics/{clinicId}/doctorAvailability`
+- `clinics/{clinicId}/auditLogs`
+- `clinics/{clinicId}/patientDirectory`
+- `clinics/{clinicId}/voiceAlertLogs`
+- `clinics/{clinicId}/campaigns`
+
+The migrator also reports categories for several datasets beyond the three nested arrays listed above. Before implementing a production exporter, every source collection and subcollection must be mapped to a destination table or explicitly classified as intentionally excluded with user approval. Do not silently omit a collection.
+
+Platform-admin records and Firebase Authentication accounts require separate source identification and export handling. Confirm the actual production collection/document paths from the repository's data model and project configuration; do not infer a path from a display label.
+
+## 4. Current implementation status
+
+The migration guide previously showed a native `gcloud firestore export` command followed by passing `firestore-export.json` to the migrator. That sequence was incorrect and has been removed.
+
+The current migrator file exports a `FirestoreD1Migrator` class, but the reviewed version does not contain a verified command-line entry point that reads a JSON file, constructs a D1 adapter, or handles `--execute`. Therefore, the example CLI commands are intentionally not provided here.
+
+**Migration is not ready to run.** The next engineering tasks are:
+
+1. Implement and test a deterministic exporter/converter for the confirmed Firestore source paths.
+2. Export Firebase Authentication accounts separately using an approved secure method, then map them without inventing account status or credentials.
+3. Validate completeness, pagination, nested collection coverage, and explicit empty arrays.
+4. Implement a real migrator CLI and D1 adapter with dry-run as the default and an explicit execute gate.
+5. Test the entire pipeline with synthetic fixtures and a non-production test database.
+6. Reconcile source and destination record counts and per-record checksums before any production import.
+
+## 5. Production safety
+
+Do not run a production export, import, deployment, or backend cutover as part of this documentation or code review. Firebase must remain untouched until the user explicitly approves a separately reviewed migration plan.
