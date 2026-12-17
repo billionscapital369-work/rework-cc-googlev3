@@ -73,3 +73,28 @@ Do not run a production export, import, deployment, or backend cutover as part o
 ### Membership timestamp and schema constraint
 
 The target schema in `cloudflare-prototype/migrations/0001_initial_schema.sql` defines both `clinic_memberships.created_at` and `clinic_memberships.updated_at` as `TEXT NOT NULL`. The Firestore rules require `createdAt` and `updatedAt` on the clinic document, but those are clinic-level timestamps and are not evidence of when each individual user's membership was created or updated. The reviewed source model does not establish per-membership timestamps. Consequently, neither copying clinic timestamps onto membership rows nor inserting null values is a valid lossless mapping under the current schema. The membership migration remains blocked until the source semantics and an explicit, approved target-schema/data-contract change are established. Do not alter the NOT NULL constraints or fabricate timestamps as a workaround.
+
+### Runtime collection coverage audit (2026-12-18)
+
+A direct comparison of `firestore.rules`, `src/services/clinicRepository.ts`, the current migrator implementation, and the initial D1 schema found additional blockers:
+
+| Firestore source | Runtime evidence | Current migrator handling | D1 target candidate |
+| --- | --- | --- | --- |
+| `clinics/{id}/receptionists` | Read and written by the clinic repository; rules define the collection | No receptionist validation or insert loop, despite a report category being initialized | `receptionists` |
+| `clinics/{id}/availability` | Read by the clinic repository; rules define the collection | No validation or insert loop | `clinic_availability_plans` |
+| `clinics/{id}/doctorAvailability` | Read and written by the clinic repository; rules define the collection | No validation or insert loop | `doctor_availability_plans` |
+| `clinics/{id}/auditLogs` | Read and written by the clinic repository; rules define the collection | No validation or insert loop | `audit_logs` |
+| `clinics/{id}/patientDirectory` | Read and written by the clinic repository; rules define the collection | No validation or insert loop | `patient_directory` |
+| `clinics/{id}/voiceAlertLogs` | Read and written by the clinic repository; rules define the collection | No validation or insert loop | `voice_alert_logs` |
+| `clinics/{id}/campaigns` | Written by the clinic repository; rules define the collection | No validation or insert loop | `campaigns` |
+| `clinics/{id}/queueCounters` | Rules define the collection | No validation or insert loop | `queue_counters` |
+| `clinics/{id}/idempotency` | Rules define the collection | No validation or insert loop | `booking_idempotency` |
+| `clinics/{id}/patientTokens` | Rules define the collection | No validation or insert loop | No verified D1 target in the reviewed schema |
+
+The current migrator's clinic processing loops actually write clinic rows, clinic media, membership rows, doctor rows, and appointment rows. The other report categories initialized in the report object are not proof of implemented processing: the reviewed method contains no corresponding validation/insert loops for receptionists, availability plans, counters, patient directory, campaigns, voice alerts, audit logs, reassignments, or daily closures.
+
+The `patientTokens` collection is security-sensitive and must not be copied or discarded by assumption. Its token purpose, lifecycle, and replacement behavior must be established before any migration decision. Likewise, rules alone establish that `queueCounters` and `idempotency` paths exist, but do not prove that every clinic currently has documents in them; the exporter must enumerate them and preserve explicit empty results.
+
+The initial D1 schema includes candidate tables for most listed operational collections, but a table's existence is not proof that its source fields, nullability, enum semantics, ordering, or lifecycle match. `appointment_reassignments` and `daily_register_closures` also require source-path and data-model confirmation; do not infer their source records from similarly named audit events.
+
+**Conclusion:** the current migrator is materially incomplete relative to the app's Firestore runtime and security-rule collection surface. Do not implement the exporter against the current three-array clinic contract yet. First establish a complete source-to-target field mapping for every collection, including receptionist records and operational state, then add fixture coverage for populated and empty collections. No production data has been accessed or changed in this audit.
