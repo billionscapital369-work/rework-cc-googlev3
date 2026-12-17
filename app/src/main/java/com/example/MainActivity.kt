@@ -83,7 +83,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.signOutUser
+import com.example.data.BackendMode
+import com.example.data.BackendModeConfig
+import com.example.data.ClinicDataSource
 import com.example.data.ClinicRepository
+import com.example.data.CloudflareClinicDataSource
+import com.example.data.CloudflareRepository
 import com.example.domain.AppLanguage
 import com.example.domain.AppRole
 import com.example.domain.QueueBusinessRules
@@ -122,6 +127,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -189,40 +195,98 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun ClinicQueueRoot(onThemeChanged: (String) -> Unit) {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    var preAuthLanguage by rememberSaveable { mutableStateOf(AppLanguage.ENGLISH.name) }
-
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
+    val context = LocalContext.current
+    val runtimeBackendMode = remember { BackendModeConfig.resolveRuntimeMode() }
+    val isCloudflareMode = runtimeBackendMode == BackendMode.CLOUDFLARE
+    val cloudflareRepo = remember(isCloudflareMode, context) {
+        if (isCloudflareMode) {
+            CloudflareRepository(
+                context = context.applicationContext,
+                baseUrl = BuildConfig.CLOUDFLARE_API_BASE_URL,
+                wsBaseUrl = BuildConfig.CLOUDFLARE_WS_BASE_URL,
+                backendMode = BackendMode.CLOUDFLARE,
+            )
+        } else {
+            null
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
-    val user = currentUser
-    val context = LocalContext.current
+    var currentUser by remember {
+        mutableStateOf(if (isCloudflareMode) null else Firebase.auth.currentUser)
+    }
+    var cfAuthRestoring by remember { mutableStateOf(isCloudflareMode) }
+    var cfUserId by remember {
+        mutableStateOf(if (isCloudflareMode) cloudflareRepo?.currentUserUid else null)
+    }
+    var cfUserEmail by remember {
+        mutableStateOf(if (isCloudflareMode) cloudflareRepo?.currentUserEmail else null)
+    }
+    var preAuthLanguage by rememberSaveable { mutableStateOf(AppLanguage.ENGLISH.name) }
+
+    LaunchedEffect(isCloudflareMode, cloudflareRepo) {
+        if (isCloudflareMode && cloudflareRepo != null) {
+            val restored = cloudflareRepo.restoreSession()
+            if (restored) {
+                cfUserId = cloudflareRepo.currentUserUid
+                cfUserEmail = cloudflareRepo.currentUserEmail.orEmpty()
+            } else {
+                cfUserId = null
+                cfUserEmail = null
+            }
+            cfAuthRestoring = false
+        }
+    }
+
+    DisposableEffect(isCloudflareMode) {
+        if (isCloudflareMode) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth ->
+                currentUser = auth.currentUser
+            }
+            Firebase.auth.addAuthStateListener(listener)
+            onDispose { Firebase.auth.removeAuthStateListener(listener) }
+        }
+    }
+
+    val activeUid = if (isCloudflareMode) cfUserId else currentUser?.uid
+    val activeEmail = if (isCloudflareMode) cfUserEmail.orEmpty() else currentUser?.email.orEmpty()
     val gateScope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val clinicProjectId = remember { runCatching { FirebaseApp.getInstance().options.projectId.orEmpty() }.getOrDefault("") }
+    val credentialManager = remember(isCloudflareMode, context) {
+        if (isCloudflareMode) null else CredentialManager.create(context)
+    }
+    val clinicProjectId = remember(isCloudflareMode) {
+        if (isCloudflareMode) "" else runCatching { FirebaseApp.getInstance().options.projectId.orEmpty() }.getOrDefault("")
+    }
 
-    var licenceActive by remember(user?.uid) { mutableStateOf(false) }
-    var licenceDetails by remember(user?.uid) { mutableStateOf<LicensedSession?>(null) }
-    var licenceError by remember(user?.uid) { mutableStateOf("") }
-    var licenceRejectedStatus by remember(user?.uid) { mutableStateOf<String?>(null) }
-    var licenceTransientWarning by remember(user?.uid) { mutableStateOf("") }
-    var licenceRetry by remember(user?.uid) { mutableStateOf(0) }
+    var licenceActive by remember(activeUid) { mutableStateOf(false) }
+    var licenceDetails by remember(activeUid) { mutableStateOf<LicensedSession?>(null) }
+    var licenceError by remember(activeUid) { mutableStateOf("") }
+    var licenceRejectedStatus by remember(activeUid) { mutableStateOf<String?>(null) }
+    var licenceTransientWarning by remember(activeUid) { mutableStateOf("") }
+    var licenceRetry by remember(activeUid) { mutableStateOf(0) }
 
-    LaunchedEffect(user?.uid, licenceRetry) {
+    LaunchedEffect(activeUid, licenceRetry, isCloudflareMode) {
         licenceActive = false
         licenceError = ""
         licenceRejectedStatus = null
         licenceTransientWarning = ""
-        if (user != null) {
+        if (activeUid != null) {
             var transientFailures = 0
             while (true) {
-                when (val outcome = verifyLicensedSession(clinicProjectId)) {
+                val outcome = if (isCloudflareMode && cloudflareRepo != null) {
+                    cloudflareRepo.verifyLicenceStatus()
+                } else {
+                    verifyLicensedSession(clinicProjectId)
+                }
+                when (outcome) {
                     is LicenceVerificationOutcome.RefreshTokenRequired -> {
+                        if (isCloudflareMode) {
+                            licenceActive = false
+                            licenceRejectedStatus = "UNAVAILABLE"
+                            licenceError = "Unexpected token refresh request."
+                            break
+                        }
                         try {
                             Firebase.auth.signInWithCustomToken(outcome.customToken).await()
                             continue
@@ -300,11 +364,25 @@ private fun ClinicQueueRoot(onThemeChanged: (String) -> Unit) {
             }
         }
     }
-    if (user == null) {
+    if (cfAuthRestoring) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+    } else if (activeUid == null) {
         AuthScreen(
             selectedLanguage = AppLanguage.entries.firstOrNull { it.name == preAuthLanguage } ?: AppLanguage.ENGLISH,
             onLanguageSelected = { preAuthLanguage = it.name },
-            onAuthSuccess = { currentUser = Firebase.auth.currentUser },
+            onAuthSuccess = {
+                if (isCloudflareMode && cloudflareRepo != null) {
+                    cfUserId = cloudflareRepo.currentUserUid
+                    cfUserEmail = cloudflareRepo.currentUserEmail.orEmpty()
+                } else {
+                    currentUser = Firebase.auth.currentUser
+                }
+            },
+            cloudflareRepository = cloudflareRepo,
         )
     } else if (!licenceActive) {
         val gateHeadline = when (licenceRejectedStatus) {
@@ -348,7 +426,17 @@ private fun ClinicQueueRoot(onThemeChanged: (String) -> Unit) {
                             Text("Retry Verification")
                         }
                         OutlinedButton(
-                            onClick = { signOutUser(credentialManager = credentialManager, scope = gateScope) },
+                            onClick = {
+                                if (isCloudflareMode && cloudflareRepo != null) {
+                                    gateScope.launch {
+                                        runCatching { cloudflareRepo.logout() }
+                                        cfUserId = null
+                                        cfUserEmail = null
+                                    }
+                                } else if (credentialManager != null) {
+                                    signOutUser(credentialManager = credentialManager, scope = gateScope)
+                                }
+                            },
                             modifier = Modifier.testTag("licence_sign_out_button"),
                         ) {
                             Text("Sign Out")
@@ -358,15 +446,20 @@ private fun ClinicQueueRoot(onThemeChanged: (String) -> Unit) {
             }
         }
     } else {
-        key(user.uid) {
+        key(activeUid) {
             AuthenticatedClinicApp(
-                currentUserId = user.uid,
-                currentUserEmail = user.email.orEmpty(),
+                currentUserId = activeUid,
+                currentUserEmail = activeEmail,
                 licenceDetails = licenceDetails,
                 licenceTransientWarning = licenceTransientWarning,
                 onRefreshLicence = { licenceRetry++ },
                 initialLanguage = AppLanguage.entries.firstOrNull { it.name == preAuthLanguage } ?: AppLanguage.ENGLISH,
                 onThemeChanged = onThemeChanged,
+                cloudflareRepo = cloudflareRepo,
+                onCloudflareSignedOut = {
+                    cfUserId = null
+                    cfUserEmail = null
+                },
             )
         }
     }
@@ -382,11 +475,16 @@ private fun AuthenticatedClinicApp(
     onRefreshLicence: () -> Unit,
     initialLanguage: AppLanguage,
     onThemeChanged: (String) -> Unit,
+    cloudflareRepo: CloudflareRepository? = null,
+    onCloudflareSignedOut: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val isCloudflareMode = cloudflareRepo != null
+    val credentialManager = remember(isCloudflareMode, context) {
+        if (isCloudflareMode) null else CredentialManager.create(context)
+    }
 
     val viewModel: ClinicViewModel = viewModel(
         key = currentUserId,
@@ -395,10 +493,15 @@ private fun AuthenticatedClinicApp(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val dataSource: ClinicDataSource = if (cloudflareRepo != null) {
+                    CloudflareClinicDataSource(cloudflareRepo)
+                } else {
+                    val databaseId = app.getString(R.string.firestore_database_id)
+                    val db = FirebaseFirestore.getInstance(databaseId)
+                    ClinicRepository(db)
+                }
                 ClinicViewModel(
-                    repository = ClinicRepository(db),
+                    repository = dataSource,
                     currentUserId = currentUserId,
                     currentUserEmail = currentUserEmail,
                     isOnlineFlow = NetworkConnectivityMonitor.observeIsOnline(app),
@@ -465,7 +568,8 @@ private fun AuthenticatedClinicApp(
         }
     }
 
-    LaunchedEffect(selectedClinic?.id, notificationsPermitted) {
+    LaunchedEffect(isCloudflareMode, selectedClinic?.id, notificationsPermitted) {
+        if (isCloudflareMode) return@LaunchedEffect
         val clinic = selectedClinic ?: return@LaunchedEffect
         val osEnabled = (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
@@ -599,7 +703,16 @@ private fun AuthenticatedClinicApp(
                         modifier = Modifier.padding(end = 4.dp),
                     )
                     IconButton(
-                        onClick = { signOutUser(credentialManager = credentialManager, scope = scope) },
+                        onClick = {
+                            if (cloudflareRepo != null) {
+                                scope.launch {
+                                    runCatching { cloudflareRepo.logout() }
+                                    onCloudflareSignedOut()
+                                }
+                            } else if (credentialManager != null) {
+                                signOutUser(credentialManager = credentialManager, scope = scope)
+                            }
+                        },
                         modifier = Modifier.testTag("sign_out_button"),
                     ) {
                         Icon(
@@ -707,9 +820,10 @@ private fun AuthenticatedClinicApp(
                 }
             }
 
+            val backendLabel = if (isCloudflareMode) "Cloudflare" else "Firebase"
             val strip = when (syncState) {
-                SyncState.LIVE_SYNCED -> SyncStripStyle(StatusInTownContainer.copy(alpha = 0.7f), StatusInTownDarkGreen, Icons.Filled.CloudDone, "Live Synced with Firebase")
-                SyncState.SYNCING -> SyncStripStyle(StatusWarningContainer.copy(alpha = 0.8f), StatusWarningAmber, Icons.Filled.CloudSync, "Syncing live queue with Firebase...")
+                SyncState.LIVE_SYNCED -> SyncStripStyle(StatusInTownContainer.copy(alpha = 0.7f), StatusInTownDarkGreen, Icons.Filled.CloudDone, "Live Synced with $backendLabel")
+                SyncState.SYNCING -> SyncStripStyle(StatusWarningContainer.copy(alpha = 0.8f), StatusWarningAmber, Icons.Filled.CloudSync, "Syncing live queue with $backendLabel...")
                 SyncState.OFFLINE_CACHE -> SyncStripStyle(StatusUnavailableContainer, StatusUnavailableRed, Icons.Filled.CloudOff, "Offline — viewing cached queue; bookings require live connection")
             }
             Surface(color = strip.bg, modifier = Modifier.fillMaxWidth().testTag("sync_status_strip")) {
@@ -772,7 +886,7 @@ private fun AuthenticatedClinicApp(
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             CircularProgressIndicator()
-                            Text("Connecting to Firebase live queue...", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Connecting to $backendLabel live queue...", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }

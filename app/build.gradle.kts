@@ -20,6 +20,13 @@ android {
     versionName = "1.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val cfEnabled = (System.getenv("CLOUDFLARE_ENABLED") ?: project.findProperty("CLOUDFLARE_ENABLED")?.toString() ?: "false").toBoolean()
+    val cfApiUrl = (System.getenv("CLOUDFLARE_API_BASE_URL") ?: project.findProperty("CLOUDFLARE_API_BASE_URL")?.toString() ?: "").replace("\"", "\\\"")
+    val cfWsUrl = (System.getenv("CLOUDFLARE_WS_BASE_URL") ?: project.findProperty("CLOUDFLARE_WS_BASE_URL")?.toString() ?: "").replace("\"", "\\\"")
+    buildConfigField("boolean", "CLOUDFLARE_ENABLED", cfEnabled.toString())
+    buildConfigField("String", "CLOUDFLARE_API_BASE_URL", "\"$cfApiUrl\"")
+    buildConfigField("String", "CLOUDFLARE_WS_BASE_URL", "\"$cfWsUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building,
@@ -81,6 +88,7 @@ secrets {
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
   ignoreList.add("FIRESTORE_DATABASE_ID")
   ignoreList.add("VITE_.*")
+  ignoreList.add("CLOUDFLARE_.*")
 }
 
 // Fail the Android build if Firebase client configuration is missing.

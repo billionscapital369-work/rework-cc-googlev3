@@ -12,8 +12,9 @@ import {
   serverTimestamp,
   type Firestore
 } from "firebase/firestore";
-import { verifyPwaSessionWithApi } from "./license";
+import { evaluatePwaSessionResponse, verifyPwaSessionWithApi } from "./license";
 import { getPwaBackendMode } from "./services/backendConfig";
+import { getPatientCloudflareApi, type PwaAuthSession } from "./services/cloudflareApi";
 
 type Clinic = {
   id: string;
@@ -142,14 +143,17 @@ const requiredFirebaseConfig = [
   firebaseConfig.projectId,
   firebaseConfig.messagingSenderId
 ];
-const configured = requiredFirebaseConfig.every(v => typeof v === "string" && v.length > 8);
+const configuredBackendMode = getPwaBackendMode();
+const isCloudflareMode = configuredBackendMode === "cloudflare";
+const configured = isCloudflareMode
+  ? String(env.VITE_CLOUDFLARE_API_URL || "").trim().startsWith("https://")
+  : requiredFirebaseConfig.every(v => typeof v === "string" && v.length > 8);
 
 let app: FirebaseApp | null = null;
 let auth: Auth | null = null;
 let db: Firestore | null = null;
 
-const configuredBackendMode = getPwaBackendMode();
-if (configuredBackendMode === "firebase" && configured) {
+if (!isCloudflareMode && configured) {
   app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
   auth = getAuth(app);
   db = getFirestore(app, FIRESTORE_DB_ID);
@@ -379,8 +383,105 @@ export default function App() {
   const bookingRequestIdRef = useRef<{ key: string; requestId: string }>({ key: "", requestId: "" });
 
 
-  // 1. Firebase Auth + Licensed Session Claim
+  const cfApi = useMemo(() => (isCloudflareMode ? getPatientCloudflareApi() : null), []);
+  const [cfUser, setCfUser] = useState<PwaAuthSession["user"] | null>(() =>
+    isCloudflareMode ? getPatientCloudflareApi().getCurrentUser() : null
+  );
+  const [cfAuthMode, setCfAuthMode] = useState<"login" | "register" | "reset">("login");
+  const [cfEmail, setCfEmail] = useState("");
+  const [cfPassword, setCfPassword] = useState("");
+  const [cfResetToken, setCfResetToken] = useState("");
+  const [cfResetSent, setCfResetSent] = useState(false);
+  const [cfAuthBusy, setCfAuthBusy] = useState(false);
+  const [cfAuthError, setCfAuthError] = useState("");
+  const [cfMyAppointments, setCfMyAppointments] = useState<Appointment[]>([]);
+  const [cfRefreshTick, setCfRefreshTick] = useState(0);
+
+  async function handleCfAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cfApi) return;
+    setCfAuthError("");
+    setCfAuthBusy(true);
+    try {
+      if (cfAuthMode === "register") {
+        await cfApi.registerPatient(cfEmail.trim(), cfPassword);
+        const session = await cfApi.login(cfEmail.trim(), cfPassword);
+        setCfUser(session.user);
+      } else if (cfAuthMode === "reset") {
+        if (!cfResetSent) {
+          await cfApi.requestPasswordReset(cfEmail.trim());
+          setCfResetSent(true);
+        } else {
+          await cfApi.resetPassword(cfResetToken.trim(), cfPassword);
+          setCfAuthMode("login");
+          setCfResetSent(false);
+          setCfResetToken("");
+          setCfAuthError("Password updated. Please sign in.");
+        }
+      } else {
+        const session = await cfApi.login(cfEmail.trim(), cfPassword);
+        setCfUser(session.user);
+      }
+      setCfRefreshTick(n => n + 1);
+    } catch (err) {
+      setCfAuthError(err instanceof Error ? err.message : "Authentication failed.");
+    } finally {
+      setCfAuthBusy(false);
+    }
+  }
+
+  async function handleCfLogout() {
+    if (!cfApi) return;
+    await cfApi.logout();
+    setCfUser(null);
+    setCfMyAppointments([]);
+    setBooking(null);
+    setAppointment(null);
+  }
+
+  // 1. Licence Verification & Auth Session Initialization
   useEffect(() => {
+    if (isCloudflareMode) {
+      if (!cfApi) return;
+      let disposed = false;
+      const verifyCfLicenceAndSession = async (attempt = 0) => {
+        try {
+          const [{ httpStatus, payload }, restoredUser] = await Promise.all([
+            cfApi.getLicenceStatus(),
+            cfApi.isAuthenticated() ? cfApi.restoreSession() : Promise.resolve(null)
+          ]);
+          if (disposed) return;
+          setCfUser(restoredUser);
+          const outcome = evaluatePwaSessionResponse(httpStatus, payload);
+          if (outcome.kind === "blocked") {
+            setReady(false);
+            setBlockedTitle(outcome.title);
+            setError(outcome.message);
+            if (outcome.temporary && attempt < 3) {
+              window.setTimeout(() => { if (!disposed) void verifyCfLicenceAndSession(attempt + 1); }, 2500);
+            }
+            return;
+          }
+          setError("");
+          setBlockedTitle("Licence verification required");
+          setReady(true);
+        } catch (e) {
+          if (!disposed) {
+            setReady(false);
+            setBlockedTitle("Clinic connection unavailable");
+            setError(e instanceof Error ? e.message : "Clinic licence verification failed. Please retry.");
+            if (attempt < 3) {
+              window.setTimeout(() => { if (!disposed) void verifyCfLicenceAndSession(attempt + 1); }, 2500);
+            }
+          }
+        }
+      };
+      void verifyCfLicenceAndSession();
+      return () => {
+        disposed = true;
+      };
+    }
+
     if (!auth) return;
     let disposed = false;
     const verifySession = async (user: import("firebase/auth").User, attempt = 0) => {
@@ -434,10 +535,32 @@ export default function App() {
       disposed = true;
       unsubAuth();
     };
-  }, []);
+  }, [cfApi]);
 
   // Periodic token/session refresh
   useEffect(() => {
+    if (isCloudflareMode) {
+      if (!ready || !cfApi) return;
+      const timer = window.setInterval(async () => {
+        try {
+          const { httpStatus, payload } = await cfApi.getLicenceStatus();
+          const outcome = evaluatePwaSessionResponse(httpStatus, payload);
+          if (outcome.kind === "blocked" && !outcome.temporary) {
+            setReady(false);
+            setBlockedTitle(outcome.title);
+            setError(outcome.message);
+          } else if (outcome.kind === "blocked") {
+            setSyncWarning(outcome.message);
+          } else {
+            setSyncWarning("");
+          }
+        } catch (e) {
+          setSyncWarning(e instanceof Error ? e.message : "Clinic connection temporarily unavailable. Live sync will retry.");
+        }
+      }, 10 * 60 * 1000);
+      return () => window.clearInterval(timer);
+    }
+
     if (!ready || !auth?.currentUser) return;
     const timer = window.setInterval(async () => {
       const user = auth?.currentUser;
@@ -463,12 +586,41 @@ export default function App() {
       }
     }, 10 * 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [ready]);
+  }, [ready, cfApi]);
 
-  // 2. Resolve the clinic directly. The primary clinic ID is configured at build time,
-  // so the single-clinic patient portal does not need an expensive/fragile collection scan.
-  // Transient API/network failures retry automatically while this page remains open.
+  // 2. Resolve the clinic directly.
   useEffect(() => {
+    if (isCloudflareMode) {
+      if (!ready || !cfApi) return;
+      let disposed = false;
+      const loadCfClinics = async () => {
+        try {
+          let rows: Clinic[] = [];
+          if (requestedClinicId) {
+            const single = await cfApi.getClinic(requestedClinicId);
+            if (single && single.active) rows = [single];
+          }
+          if (!rows.length && !requestedClinicId) {
+            rows = (await cfApi.getClinics()).filter(c => c.active !== false);
+          }
+          if (!disposed) {
+            setClinics(rows);
+            setClinicsLoaded(true);
+            setError(rows.length ? "" : "No active clinic was found for this booking link.");
+          }
+        } catch (e) {
+          if (!disposed) {
+            setClinicsLoaded(true);
+            setError(e instanceof Error ? e.message : "Unable to load clinic profile from Cloudflare API.");
+          }
+        }
+      };
+      void loadCfClinics();
+      return () => {
+        disposed = true;
+      };
+    }
+
     if (!ready || !auth?.currentUser) return;
     let disposed = false;
 
@@ -529,10 +681,44 @@ export default function App() {
     };
   }, [ready, requestedClinicId]);
 
-  // 3. Keep the Patient PWA doctor directory aligned with the Android patient flow.
-  // The licensed API is authoritative; a parallel Firestore listener could overwrite
-  // its complete result with a partial client-side snapshot.
+  // 3. Doctor directory (Cloudflare REST or Firebase Licensed API)
   useEffect(() => {
+    if (isCloudflareMode) {
+      if (!clinicId || !ready || !cfApi) {
+        setDoctors([]);
+        setDoctorsLoaded(false);
+        setDoctorError("");
+        setDoctorDiagnostics(null);
+        setDoctorId("");
+        return;
+      }
+      let disposed = false;
+      const loadCfDoctors = async () => {
+        try {
+          const allDocs = await cfApi.getDoctors(clinicId);
+          const activeDocs = sortDoctorsWithDoctor1First(
+            allDocs.filter(d => d.active === true && d.isRemoved !== true)
+          );
+          if (!disposed) {
+            setDoctors(activeDocs);
+            setDoctorsLoaded(true);
+            setDoctorDiagnostics(null);
+            setDoctorError("");
+            setDoctorId(curr => (activeDocs.some(d => d.id === curr) ? curr : activeDocs[0]?.id || ""));
+          }
+        } catch (e) {
+          if (!disposed) {
+            setDoctorsLoaded(true);
+            setDoctorError(e instanceof Error ? e.message : "Doctor directory unavailable.");
+          }
+        }
+      };
+      void loadCfDoctors();
+      return () => {
+        disposed = true;
+      };
+    }
+
     if (!clinicId || !ready || !auth?.currentUser) {
       setDoctors([]);
       setDoctorsLoaded(false);
@@ -592,10 +778,36 @@ export default function App() {
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [clinicId, ready]);
+  }, [clinicId, ready, cfApi, cfRefreshTick]);
 
-  // 4. Real-time doctorAvailability & clinic availability listeners
+  // 4. Real-time doctorAvailability & clinic availability listeners (Cloudflare batch + WS or Firestore)
   useEffect(() => {
+    if (isCloudflareMode) {
+      if (!clinicId || !ready || !cfApi) {
+        setDoctorPlans({});
+        setClinicPlans({});
+        return;
+      }
+      let disposed = false;
+      const loadBatch = async () => {
+        try {
+          const { clinicPlans: cp, doctorPlans: dp } = await cfApi.getAvailabilityBatch(clinicId);
+          if (!disposed) {
+            setClinicPlans(cp);
+            setDoctorPlans(dp);
+          }
+        } catch (err) {
+          if (!disposed) {
+            setSyncWarning(err instanceof Error ? err.message : "Availability sync will retry.");
+          }
+        }
+      };
+      void loadBatch();
+      return () => {
+        disposed = true;
+      };
+    }
+
     if (!clinicId || !ready || !db) {
       setDoctorPlans({});
       setClinicPlans({});
@@ -610,8 +822,6 @@ export default function App() {
           const separator = d.id.lastIndexOf("__");
           const doctorKey = plan.doctorId || (separator > 0 ? d.id.slice(0, separator) : "");
           const planDate = plan.dateKey || (separator > 0 ? d.id.slice(separator + 2) : "");
-          // Index by the explicit Firestore fields as well as the document ID.
-          // This keeps Android-written plans resolvable if the document ID format changes.
           if (doctorKey && planDate) next[`${doctorKey}__${planDate}`] = plan;
           next[d.id] = plan;
         });
@@ -642,12 +852,71 @@ export default function App() {
       unsubDocPlans();
       unsubClinicPlans();
     };
-  }, [clinicId, ready]);
+  }, [clinicId, ready, cfApi, cfRefreshTick]);
+
+  // 4b. Cloudflare Live Queue WebSocket Sync & Patient Appointments History
+  useEffect(() => {
+    if (!isCloudflareMode || !clinicId || !doctorId || !ready || !cfApi) return;
+    const activeDate = todayKey();
+    const unsubWs = cfApi.subscribeLiveQueue(
+      clinicId,
+      doctorId,
+      activeDate,
+      (update) => {
+        if (typeof update.currentQueueNumber === "number") {
+          setDoctors(prev =>
+            prev.map(d =>
+              d.id === doctorId
+                ? { ...d, currentQueueNumber: update.currentQueueNumber, activeOperatingDate: activeDate }
+                : d
+            )
+          );
+        }
+        if (update.type && update.type !== "SNAPSHOT") {
+          setCfRefreshTick(n => n + 1);
+        }
+      },
+      () => {
+        // Ignore transient WS errors; client falls back to polling
+      }
+    );
+    return () => unsubWs();
+  }, [clinicId, doctorId, ready, cfApi, cfUser]);
+
+  useEffect(() => {
+    if (!isCloudflareMode || !ready || !cfApi || !cfUser) {
+      setCfMyAppointments([]);
+      return;
+    }
+    let disposed = false;
+    cfApi.getMyAppointments()
+      .then(list => {
+        if (!disposed) setCfMyAppointments(list);
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, [ready, cfApi, cfUser, cfRefreshTick]);
 
   // 5. Subscribe only to the exact appointment created in this page session.
-  // Do not query every appointment for the anonymous Firebase UID: a shared mobile
-  // browser can reuse that UID across different patients on the same device.
   useEffect(() => {
+    if (isCloudflareMode) {
+      if (!clinicId || !ready || !cfApi || !booking?.appointmentId || !cfUser) {
+        setAppointment(null);
+        return;
+      }
+      let disposed = false;
+      cfApi.getAppointment(clinicId, booking.appointmentId)
+        .then(appt => {
+          if (!disposed) setAppointment(appt);
+        })
+        .catch(() => {});
+      return () => {
+        disposed = true;
+      };
+    }
+
     if (!clinicId || !ready || !db || !booking?.appointmentId) {
       setAppointment(null);
       return;
@@ -669,13 +938,34 @@ export default function App() {
       }
     );
     return () => unsub();
-  }, [clinicId, ready, booking?.appointmentId]);
+  }, [clinicId, ready, booking?.appointmentId, cfApi, cfUser, cfRefreshTick]);
 
-  // REST check for selected doctor & date (exact server parity + fallback)
+  // REST check for selected doctor & date
   useEffect(() => {
     setRestAvailability(null);
     setAvailabilityLoaded(false);
     setAvailabilityError("");
+    if (isCloudflareMode) {
+      if (!clinicId || !doctorId || !date || !ready || !cfApi) return;
+      let disposed = false;
+      cfApi.getAvailability(clinicId, doctorId, date)
+        .then(avail => {
+          if (!disposed) {
+            setRestAvailability(avail);
+            setAvailabilityLoaded(true);
+            setAvailabilityError("");
+          }
+        })
+        .catch(e => {
+          if (!disposed) {
+            setAvailabilityError(e instanceof Error ? e.message : "Availability unavailable.");
+          }
+        });
+      return () => {
+        disposed = true;
+      };
+    }
+
     if (!clinicId || !doctorId || !date || !ready || !auth?.currentUser) return;
     let disposed = false;
     const refresh = async () => {
@@ -709,13 +999,15 @@ export default function App() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [clinicId, doctorId, date, ready]);
+  }, [clinicId, doctorId, date, ready, cfApi, cfRefreshTick]);
 
   // Server-authoritative availability for every visible calendar date.
-  // Older app builds may have written date overrides that a client-side Firestore
-  // listener cannot resolve (for example, legacy document metadata). Read each
-  // visible date through the same licensed API used by booking validation.
   useEffect(() => {
+    if (isCloudflareMode) {
+      // Handled in batch via getAvailabilityBatch + local resolveDoctorDateAvailability
+      setRestAvailabilityByDate({});
+      return;
+    }
     if (!clinicId || !doctorId || !ready || !auth?.currentUser) {
       setRestAvailabilityByDate({});
       return;
@@ -745,9 +1037,6 @@ export default function App() {
         setRestAvailabilityByDate(resolved);
       }
     };
-    // Load the 14-day calendar once for this clinic/doctor selection.
-    // Firestore availability listeners above keep these dates live; refresh the
-    // licensed API snapshot only when the patient returns to the foreground.
     void refreshCalendar();
     const refreshWhenVisible = () => {
       if (document.visibilityState === "visible") void refreshCalendar();
@@ -809,7 +1098,11 @@ export default function App() {
 
   async function submitBooking() {
     setError("");
-    if (!clinic || !selectedDoctor || !auth?.currentUser) return;
+    if (!clinic || !selectedDoctor) return;
+    if (isCloudflareMode && (!cfApi || !cfUser)) {
+      return setError("Please sign in or create your patient account above before confirming booking.");
+    }
+    if (!isCloudflareMode && !auth?.currentUser) return;
     const normalizedName = clean(name);
     const normalizedMobile = mobile;
     if (normalizedName.length < 2 || normalizedName.length > 80) return setError("Enter the patient's full name.");
@@ -827,14 +1120,8 @@ export default function App() {
 
     setBusy(true);
     try {
-      const response = await fetch(CLINIC_API_URL + "/v1/bookings/online", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + (await auth.currentUser.getIdToken()),
-          "Content-Type": "application/json"
-        },
-        signal: fetchTimeoutSignal(20000),
-        body: JSON.stringify({
+      if (isCloudflareMode && cfApi) {
+        const result = await cfApi.bookOnline({
           clinicId,
           doctorId: selectedDoctor.id,
           operatingDate: date,
@@ -843,12 +1130,34 @@ export default function App() {
           villageOrTown: clean(village),
           mobileOwnership: family ? "FAMILY_MEMBER" : "PATIENT_OWN",
           requestId: stableRequestId
-        })
-      });
-      const result = (await response.json()) as { booking?: Booking; error?: string };
-      if (!response.ok || !result.booking) throw new Error(result.error || "Booking could not be completed.");
-      bookingRequestIdRef.current = { key: "", requestId: "" };
-      setBooking(result.booking);
+        });
+        bookingRequestIdRef.current = { key: "", requestId: "" };
+        setBooking(result as Booking);
+        setCfRefreshTick(n => n + 1);
+      } else if (auth?.currentUser) {
+        const response = await fetch(CLINIC_API_URL + "/v1/bookings/online", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + (await auth.currentUser.getIdToken()),
+            "Content-Type": "application/json"
+          },
+          signal: fetchTimeoutSignal(20000),
+          body: JSON.stringify({
+            clinicId,
+            doctorId: selectedDoctor.id,
+            operatingDate: date,
+            patientName: normalizedName,
+            mobileNumber: normalizedMobile,
+            villageOrTown: clean(village),
+            mobileOwnership: family ? "FAMILY_MEMBER" : "PATIENT_OWN",
+            requestId: stableRequestId
+          })
+        });
+        const result = (await response.json()) as { booking?: Booking; error?: string };
+        if (!response.ok || !result.booking) throw new Error(result.error || "Booking could not be completed.");
+        bookingRequestIdRef.current = { key: "", requestId: "" };
+        setBooking(result.booking);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Booking could not be completed. Please try again.");
     } finally {
@@ -857,16 +1166,38 @@ export default function App() {
   }
 
   async function markPaymentInitiated(appointmentId: string) {
-    if (!db || !clinicId || !appointmentId) return;
+    if (!clinicId || !appointmentId) return;
     setActionBusyId(appointmentId);
     try {
-      await updateDoc(doc(db, "clinics", clinicId, "appointments", appointmentId), {
-        paymentStatus: "INITIATED",
-        paymentMethod: "UPI",
-        updatedAt: serverTimestamp()
-      });
+      if (isCloudflareMode && cfApi) {
+        const updated = await cfApi.markUpiInitiated(clinicId, appointmentId);
+        setAppointment(updated);
+      } else if (db) {
+        await updateDoc(doc(db, "clinics", clinicId, "appointments", appointmentId), {
+          paymentStatus: "INITIATED",
+          paymentMethod: "UPI",
+          updatedAt: serverTimestamp()
+        });
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not record payment initiation.");
+    } finally {
+      setActionBusyId("");
+    }
+  }
+
+  async function cancelBookingById(appointmentId: string) {
+    if (!isCloudflareMode || !cfApi || !clinicId || !appointmentId) return;
+    setActionBusyId(appointmentId);
+    try {
+      await cfApi.cancelAppointment(clinicId, appointmentId);
+      if (booking?.appointmentId === appointmentId) {
+        setBooking(null);
+        setAppointment(null);
+      }
+      setCfRefreshTick(n => n + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not cancel appointment.");
     } finally {
       setActionBusyId("");
     }
@@ -878,7 +1209,11 @@ export default function App() {
         <section className="panel">
           <p className="eyebrow">CLINICQUEUE</p>
           <h1>Patient booking</h1>
-          <p>Firebase Web App configuration is required before running this PWA.</p>
+          <p>
+            {isCloudflareMode
+              ? "Cloudflare API configuration (VITE_CLOUDFLARE_API_URL) is required before running this PWA."
+              : "Firebase Web App configuration is required before running this PWA."}
+          </p>
         </section>
       </main>
     );
@@ -1032,6 +1367,15 @@ export default function App() {
               </div>
             </div>
           )}
+          {isCloudflareMode && booking.appointmentId && (
+            <button
+              className="secondary"
+              style={{ marginBottom: "8px" }}
+              onClick={() => void cancelBookingById(booking.appointmentId)}
+            >
+              Cancel booking
+            </button>
+          )}
           <button
             className="secondary"
             onClick={() => {
@@ -1048,6 +1392,75 @@ export default function App() {
       ) : (
         clinic && (
           <>
+            {isCloudflareMode && (
+              <section className="panel" id="patient-account">
+                <div className="step">
+                  <span>★</span>
+                  <div>
+                    <h2>{cfUser ? "Patient account signed in" : "Patient sign in to confirm booking"}</h2>
+                    <p>{cfUser ? `Signed in as ${cfUser.email}` : "Sign in or create an account to confirm online tokens and track your queue."}</p>
+                  </div>
+                </div>
+                {cfUser ? (
+                  <div>
+                    <button type="button" className="secondary" onClick={() => void handleCfLogout()}>
+                      Sign out
+                    </button>
+                    {cfMyAppointments.length > 0 && (
+                      <div style={{ marginTop: "12px" }}>
+                        <strong>Recent bookings</strong>
+                        {cfMyAppointments.slice(0, 3).map(appt => (
+                          <div key={appt.id} className="notice" style={{ marginTop: "6px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                            <span>
+                              <strong>{appt.queueLabel || `Q-${appt.queueNumber}`}</strong> · {appt.operatingDate} · {appt.queueStatus}
+                            </span>
+                            {appt.queueStatus === "WAITING" && appt.id && (
+                              <button type="button" className="secondary" onClick={() => void cancelBookingById(appt.id!)}>
+                                Cancel
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <form onSubmit={handleCfAuthSubmit} style={{ display: "grid", gap: "10px" }}>
+                    <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                      <button type="button" className={cfAuthMode === "login" ? "primary" : "secondary"} onClick={() => { setCfAuthMode("login"); setCfAuthError(""); }}>Sign in</button>
+                      <button type="button" className={cfAuthMode === "register" ? "primary" : "secondary"} onClick={() => { setCfAuthMode("register"); setCfAuthError(""); }}>Create account</button>
+                      <button type="button" className={cfAuthMode === "reset" ? "primary" : "secondary"} onClick={() => { setCfAuthMode("reset"); setCfResetSent(false); setCfAuthError(""); }}>Reset password</button>
+                    </div>
+                    <label>
+                      Email
+                      <input type="email" required value={cfEmail} onChange={e => setCfEmail(e.target.value)} placeholder="patient@example.com" />
+                    </label>
+                    {cfAuthMode === "reset" && cfResetSent && (
+                      <label>
+                        Reset token
+                        <input required value={cfResetToken} onChange={e => setCfResetToken(e.target.value)} placeholder="Paste reset token" />
+                      </label>
+                    )}
+                    {(cfAuthMode !== "reset" || cfResetSent) && (
+                      <label>
+                        {cfAuthMode === "reset" ? "New password" : "Password"}
+                        <input type="password" required minLength={8} value={cfPassword} onChange={e => setCfPassword(e.target.value)} placeholder="Minimum 8 characters" />
+                      </label>
+                    )}
+                    {cfAuthError && <div className="alert">{cfAuthError}</div>}
+                    <button type="submit" className="primary" disabled={cfAuthBusy}>
+                      {cfAuthBusy
+                        ? "Please wait…"
+                        : cfAuthMode === "register"
+                          ? "Create account & sign in"
+                          : cfAuthMode === "reset"
+                            ? (cfResetSent ? "Update password" : "Request reset token")
+                            : "Sign in"}
+                    </button>
+                  </form>
+                )}
+              </section>
+            )}
             <section className="patient-welcome" id="home">
               <div className="welcome-copy"><span className="welcome-kicker">YOUR HEALTH, ONE STEP CLOSER</span><h2>Hello{ name.trim() ? ", " + name.trim().split(" ")[0] : " there" } 👋</h2><p>Book your next check-up in seconds.</p></div>
               <div className="welcome-mark" aria-hidden="true">✚</div>
@@ -1280,10 +1693,14 @@ export default function App() {
 
               <button
                 className="primary full-width"
-                disabled={busy || unavailable || !name.trim() || !mobile.trim() || !village.trim()}
+                disabled={busy || unavailable || !name.trim() || !mobile.trim() || !village.trim() || (isCloudflareMode && !cfUser)}
                 onClick={submitBooking}
               >
-                {busy ? t("issuing") : t("confirm")}
+                {busy
+                  ? t("issuing")
+                  : isCloudflareMode && !cfUser
+                    ? "Sign in above to confirm booking"
+                    : t("confirm")}
               </button>
             </section>
           </>

@@ -61,7 +61,14 @@ import {
   updateDoctorCurrentLocation,
   verifyArrivalAndPayment,
   verifyLicensedSession,
+  signInWithCloudflarePassword,
+  registerWithCloudflarePassword,
+  resetCloudflarePassword,
+  claimCloudflareAccount,
+  restoreCloudflareSession,
+  signOutCloudflare,
 } from './services/clinicRepository';
+import { isCloudflareBackendEnabled } from './services/backendConfig';
 import { firebaseAuth, isFirebaseConfigured } from './services/firebaseClient';
 import { AuthScreen, LicenceGateScreen } from './components/AuthScreen';
 import { LanguageSwitcher } from './components/StatusComponents';
@@ -109,8 +116,9 @@ function defaultRoleForPersona(persona?: DemoPersona): AppRole {
 }
 
 export function App() {
+  const cfModeEnabled = isCloudflareBackendEnabled();
   const [userSession, setUserSession] = useState<AuthUserSession | null>(null);
-  const [isInitializingAuth, setIsInitializingAuth] = useState<boolean>(isFirebaseConfigured);
+  const [isInitializingAuth, setIsInitializingAuth] = useState<boolean>(cfModeEnabled || isFirebaseConfigured);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -161,9 +169,9 @@ export function App() {
     }
   }, []);
 
-  const runLicenceCheck = useCallback(async () => {
+  const runLicenceCheck = useCallback(async (session?: AuthUserSession | null) => {
     setIsCheckingLicence(true);
-    const outcome = await verifyLicensedSession();
+    const outcome = await verifyLicensedSession(session);
     setIsCheckingLicence(false);
     setLicenceOutcome(outcome);
     if (outcome.kind === 'ACTIVE') {
@@ -173,8 +181,24 @@ export function App() {
     }
   }, []);
 
-  // Listen to Firebase Auth when configured
+  // Listen to Firebase Auth or restore Cloudflare session depending on configured backend mode
   useEffect(() => {
+    if (cfModeEnabled) {
+      let active = true;
+      void (async () => {
+        const session = await restoreCloudflareSession();
+        if (!active) return;
+        setIsInitializingAuth(false);
+        if (session) {
+          setUserSession(session);
+          void runLicenceCheck(session);
+        }
+      })();
+      return () => {
+        active = false;
+      };
+    }
+
     if (!isFirebaseConfigured || !firebaseAuth) {
       setIsInitializingAuth(false);
       return;
@@ -189,7 +213,7 @@ export function App() {
           displayName: fbUser.displayName ?? fbUser.email ?? 'User',
         };
         setUserSession(session);
-        void runLicenceCheck();
+        void runLicenceCheck(session);
       } else {
         setUserSession((prev) => (prev?.mode === 'local' ? prev : null));
         setLicenceOutcome(null);
@@ -197,7 +221,7 @@ export function App() {
       }
     });
     return () => unsub();
-  }, [runLicenceCheck]);
+  }, [cfModeEnabled, runLicenceCheck]);
 
   // Subscribe to clinic state once authenticated & licensed
   useEffect(() => {
@@ -205,7 +229,7 @@ export function App() {
       setDataState(EMPTY_DATA_STATE);
       return;
     }
-    if (userSession.mode === 'firebase' && !licensedSession?.active) {
+    if ((userSession.mode === 'firebase' || userSession.mode === 'cloudflare') && !licensedSession?.active) {
       return;
     }
     const unsub = subscribeToClinicState(
@@ -294,6 +318,70 @@ export function App() {
     }
   };
 
+  const handleCloudflareSignIn = async (email: string, password: string) => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      const session = await signInWithCloudflarePassword(email, password);
+      setUserSession(session);
+      setActiveRole(
+        session.role === 'ADMIN' || session.role === 'OWNER'
+          ? AppRole.ADMIN
+          : session.role === 'DOCTOR'
+            ? AppRole.DOCTOR
+            : session.role === 'RECEPTIONIST'
+              ? AppRole.RECEPTIONIST
+              : AppRole.PATIENT,
+      );
+      void runLicenceCheck(session);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleCloudflareRegister = async (email: string, password: string) => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      const session = await registerWithCloudflarePassword(email, password);
+      setUserSession(session);
+      setActiveRole(AppRole.PATIENT);
+      void runLicenceCheck(session);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Registration failed.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleCloudflareReset = async (resetToken: string, newPassword: string) => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      await resetCloudflarePassword(resetToken, newPassword);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Password reset failed.');
+      throw err;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleCloudflareClaim = async (params: { claimToken: string; idToken: string; newPassword: string }) => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      await claimCloudflareAccount(params);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Account claim failed.');
+      throw err;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
   const handleEnterLocalPersona = (persona: DemoPersona) => {
     const demoUser = DEMO_USERS[persona];
     setAuthError(null);
@@ -307,6 +395,8 @@ export function App() {
   const handleSignOut = async () => {
     if (userSession?.mode === 'firebase') {
       await signOutFirebase();
+    } else if (userSession?.mode === 'cloudflare') {
+      await signOutCloudflare();
     }
     setUserSession(null);
     setLicensedSession(null);
@@ -353,13 +443,17 @@ export function App() {
         isSigningIn={isSigningIn}
         authError={authError}
         onGoogleSignIn={() => void handleGoogleSignIn()}
+        onCloudflareSignIn={handleCloudflareSignIn}
+        onCloudflareRegister={handleCloudflareRegister}
+        onCloudflareResetPassword={handleCloudflareReset}
+        onCloudflareClaimAccount={handleCloudflareClaim}
         onEnterDemoMode={handleEnterLocalPersona}
       />
     );
   }
 
-  // Licence gate for Firebase mode
-  if (userSession.mode === 'firebase' && (!licensedSession?.active || licenceOutcome?.kind !== 'ACTIVE')) {
+  // Licence gate for Firebase or Cloudflare mode
+  if ((userSession.mode === 'firebase' || userSession.mode === 'cloudflare') && (!licensedSession?.active || licenceOutcome?.kind !== 'ACTIVE')) {
     const gateTitle =
       licenceOutcome?.kind === 'REJECTED' ? `Licence ${licenceOutcome.status}` : 'ClinicQueue Licence Verification';
     const gateMessage =
@@ -372,7 +466,7 @@ export function App() {
         message={gateMessage}
         userEmail={userSession.email}
         isBusy={isCheckingLicence}
-        onRetry={() => void runLicenceCheck()}
+        onRetry={() => void runLicenceCheck(userSession)}
         onSignOut={() => void handleSignOut()}
         onSwitchToDemo={() => handleEnterLocalPersona('ADMIN_OWNER')}
       />

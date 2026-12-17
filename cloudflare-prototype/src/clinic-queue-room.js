@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { verifyAccessToken } from "./auth/token-manager.js";
+import { D1OutboxConsumer } from "./d1-outbox-consumer.js";
 import {
   clinicIssuedCount,
   currentIstDateKey,
@@ -43,7 +44,7 @@ export class ClinicQueueRoom {
     this.env = env;
     this.sql = ctx.storage.sql;
     this.schemaReady = false;
-    this.outboxConsumer = env.OUTBOX_CONSUMER || null;
+    this.outboxConsumer = env.OUTBOX_CONSUMER || (env.DB ? new D1OutboxConsumer(env.DB) : null);
     this.maxPendingOutbox = Number(env.MAX_PENDING_OUTBOX || 500);
   }
 
@@ -96,6 +97,7 @@ export class ClinicQueueRoom {
         active_operating_date TEXT NOT NULL DEFAULT '',
         current_queue_number INTEGER NOT NULL DEFAULT 0,
         current_appointment_id TEXT NOT NULL DEFAULT '',
+        extended_hours_note TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
       );
 
@@ -564,10 +566,20 @@ export class ClinicQueueRoom {
     }
   }
 
+  async ensureHydrated(clinicId) {
+    this.ensureSchema();
+    if (!clinicId || !this.env?.DB) return;
+    const meta = this.sql.exec("SELECT initialized, clinic_id FROM do_meta WHERE id = 1").one();
+    if (!meta || meta.initialized !== 1 || meta.clinic_id !== clinicId) {
+      await this.hydrateFromD1(this.env.DB, clinicId);
+    }
+  }
+
   async bookOnline(identity, input, options = {}) {
     this.ensureSchema();
     if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
     const booking = validateOnlineBooking(input);
+    await this.ensureHydrated(booking.clinicId);
     const todayKey = options.todayKey || currentIstDateKey();
     const now = options.nowIso || new Date().toISOString();
     const idemKey = onlineIdempotencyKey(booking.clinicId, booking);
@@ -849,6 +861,7 @@ export class ClinicQueueRoom {
   async bookWalkIn(identity, input, options = {}) {
     this.ensureSchema();
     const booking = validateWalkInBooking(input);
+    await this.ensureHydrated(booking.clinicId);
     const now = options.nowIso || new Date().toISOString();
     const onlineKey = onlineIdempotencyKey(booking.clinicId, booking);
     const idemKey = walkInIdempotencyKey(booking);
@@ -1178,6 +1191,7 @@ export class ClinicQueueRoom {
   async reassignAppointment(identity, clinicId, input, options = {}) {
     this.ensureSchema();
     const request = validateAppointmentReassignment(input);
+    await this.ensureHydrated(clinicId);
     const todayKey = options.todayKey || currentIstDateKey();
     const now = options.nowIso || new Date().toISOString();
     const idemKey = reassignmentIdempotencyKey(clinicId, request.requestId);
@@ -1438,6 +1452,7 @@ export class ClinicQueueRoom {
   async callNextPatient(identity, { clinicId, doctorId, operatingDate, nowIso }) {
     this.ensureSchema();
     if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
     const now = nowIso || new Date().toISOString();
     const result = this.ctx.storage.transactionSync(() => {
       const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
@@ -1528,6 +1543,842 @@ export class ClinicQueueRoom {
 
     await this.flushOutboxBestEffort();
     this.broadcastQueueUpdate(clinicId, operatingDate, doctorId, "PATIENT_CALLED", result);
+    return result;
+  }
+
+  async startConsultation(identity, { clinicId, appointmentId, previousAppointmentId = "", doctorId = "", nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+      if (target.queue_status === "COMPLETED" || target.queue_status === "CANCELLED") {
+        throw new Error("APPOINTMENT_NOT_ACTIVE");
+      }
+
+      const effectiveDoctorId = doctorId || target.doctor_id || "legacy-primary";
+      const doctor = this.getTransactionalDoctor(effectiveDoctorId, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      let previousAppointment = null;
+      const existingInChamber = this.sql
+        .exec(
+          "SELECT * FROM do_appointments WHERE operating_date = ? AND doctor_id = ? AND queue_status = 'IN_CONSULTATION' AND id != ?",
+          target.operating_date,
+          effectiveDoctorId,
+          target.id
+        )
+        .one();
+
+      if (existingInChamber) {
+        if (previousAppointmentId && existingInChamber.id === previousAppointmentId) {
+          const prevSeq = this.nextDoSeq();
+          this.sql.exec(
+            "UPDATE do_appointments SET queue_status = 'COMPLETED', completed_at = ?, updated_at = ?, do_seq = ? WHERE id = ?",
+            now,
+            now,
+            prevSeq,
+            existingInChamber.id
+          );
+          previousAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", existingInChamber.id).one();
+        } else {
+          throw new Error("DOCTOR_ALREADY_IN_CONSULTATION");
+        }
+      }
+
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET queue_status = 'IN_CONSULTATION', arrived = 1, called_at = COALESCE(called_at, ?), started_at = ?, updated_at = ?, do_seq = ? WHERE id = ?",
+        now,
+        now,
+        now,
+        doSeq,
+        target.id
+      );
+
+      let doctorPatch = null;
+      if (doctor && effectiveDoctorId !== "legacy-primary") {
+        this.sql.exec(
+          "UPDATE do_doctors SET consultation_status = 'IN_PROGRESS', active_operating_date = ?, current_queue_number = ?, current_appointment_id = ?, updated_at = ? WHERE doctor_id = ?",
+          target.operating_date,
+          target.queue_number,
+          target.id,
+          now,
+          effectiveDoctorId
+        );
+        doctorPatch = {
+          doctor_id: effectiveDoctorId,
+          consultation_status: "IN_PROGRESS",
+          active_operating_date: target.operating_date,
+          current_queue_number: target.queue_number,
+          current_appointment_id: target.id,
+          updated_at: now
+        };
+      }
+
+      let clinicPatch = null;
+      const docCountRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM do_doctors WHERE is_removed = 0").one();
+      if (effectiveDoctorId === "legacy-primary" || Number(docCountRow?.cnt || 0) <= 1 || doctor?.doctor_id === "DR001") {
+        this.sql.exec(
+          "UPDATE do_clinic_state SET active_operating_date = ?, current_queue_number = ?, current_appointment_id = ?, updated_at = ? WHERE clinic_id = ?",
+          target.operating_date,
+          target.queue_number,
+          target.id,
+          now,
+          clinicId
+        );
+        clinicPatch = {
+          consultation_status: "IN_PROGRESS",
+          active_operating_date: target.operating_date,
+          current_queue_number: target.queue_number,
+          current_appointment_id: target.id,
+          updated_at: now
+        };
+      }
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: "CONSULTATION_STARTED",
+        target_id: target.id,
+        details: `Started ${target.queue_label} for ${doctor?.name || target.doctor_name || "Doctor"} (${target.operating_date})`.slice(0, 300),
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        previousAppointment,
+        appointment: updatedAppointment,
+        doctorPatch,
+        clinicPatch,
+        auditLog
+      });
+
+      return {
+        appointmentId: target.id,
+        queueNumber: target.queue_number,
+        queueLabel: target.queue_label,
+        doctorId: effectiveDoctorId,
+        operatingDate: target.operating_date
+      };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "PATIENT_CALLED", result);
+    return result;
+  }
+
+  async completeConsultation(identity, { clinicId, appointmentId, doctorId = "", nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+      const effectiveDoctorId = doctorId || target.doctor_id || "legacy-primary";
+      const doctor = this.getTransactionalDoctor(effectiveDoctorId, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET queue_status = 'COMPLETED', completed_at = ?, updated_at = ?, do_seq = ? WHERE id = ?",
+        now,
+        now,
+        doSeq,
+        target.id
+      );
+
+      let doctorPatch = null;
+      if (doctor && doctor.current_appointment_id === target.id && effectiveDoctorId !== "legacy-primary") {
+        this.sql.exec(
+          "UPDATE do_doctors SET current_queue_number = 0, current_appointment_id = '', updated_at = ? WHERE doctor_id = ?",
+          now,
+          effectiveDoctorId
+        );
+        doctorPatch = {
+          doctor_id: effectiveDoctorId,
+          current_queue_number: 0,
+          current_appointment_id: "",
+          updated_at: now
+        };
+      }
+
+      let clinicPatch = null;
+      if (clinic.current_appointment_id === target.id) {
+        this.sql.exec(
+          "UPDATE do_clinic_state SET current_queue_number = 0, current_appointment_id = '', updated_at = ? WHERE clinic_id = ?",
+          now,
+          clinicId
+        );
+        clinicPatch = {
+          current_queue_number: 0,
+          current_appointment_id: "",
+          updated_at: now
+        };
+      }
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: "CONSULTATION_COMPLETED",
+        target_id: target.id,
+        details: `Completed consultation for ${target.queue_label}`,
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        doctorPatch,
+        clinicPatch,
+        auditLog
+      });
+
+      return {
+        appointmentId: target.id,
+        queueNumber: target.queue_number,
+        queueLabel: target.queue_label,
+        doctorId: effectiveDoctorId,
+        operatingDate: target.operating_date
+      };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "CONSULTATION_COMPLETED", result);
+    return result;
+  }
+
+  async updateSessionState(identity, { clinicId, doctorId = "", consultationStatus, operatingDate, extendedNote = null, nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    if (!["NOT_STARTED", "IN_PROGRESS", "PAUSED", "FINISHED"].includes(String(consultationStatus || ""))) {
+      throw new Error("INVALID_PARAMS");
+    }
+    if (!VALID_DATE_RE.test(String(operatingDate || ""))) {
+      throw new Error("INVALID_DATE");
+    }
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const effectiveDoctorId = doctorId || "legacy-primary";
+      const doctor = this.getTransactionalDoctor(effectiveDoctorId, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      const doSeq = this.nextDoSeq();
+      const resetCurrent = consultationStatus === "FINISHED" || consultationStatus === "NOT_STARTED";
+      const cleanNote = extendedNote !== null && extendedNote !== undefined ? String(extendedNote).trim().slice(0, 120) : null;
+
+      let doctorPatch = null;
+      if (doctor && effectiveDoctorId !== "legacy-primary") {
+        this.sql.exec(
+          `UPDATE do_doctors SET
+            consultation_status = ?, active_operating_date = ?,
+            current_queue_number = CASE WHEN ? = 1 THEN 0 ELSE current_queue_number END,
+            current_appointment_id = CASE WHEN ? = 1 THEN '' ELSE current_appointment_id END,
+            extended_hours_note = COALESCE(?, extended_hours_note),
+            updated_at = ?
+           WHERE doctor_id = ?`,
+          consultationStatus,
+          operatingDate,
+          resetCurrent ? 1 : 0,
+          resetCurrent ? 1 : 0,
+          cleanNote,
+          now,
+          effectiveDoctorId
+        );
+        const updatedDoc = this.sql.exec("SELECT * FROM do_doctors WHERE doctor_id = ?", effectiveDoctorId).one();
+        doctorPatch = {
+          doctor_id: effectiveDoctorId,
+          consultation_status: consultationStatus,
+          active_operating_date: operatingDate,
+          current_queue_number: updatedDoc?.current_queue_number || 0,
+          current_appointment_id: updatedDoc?.current_appointment_id || "",
+          extended_hours_note: updatedDoc?.extended_hours_note || "",
+          updated_at: now
+        };
+      }
+
+      let clinicPatch = null;
+      const docCountRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM do_doctors WHERE is_removed = 0").one();
+      if (effectiveDoctorId === "legacy-primary" || Number(docCountRow?.cnt || 0) <= 1 || doctor?.doctor_id === "DR001") {
+        this.sql.exec(
+          `UPDATE do_clinic_state SET
+            active_operating_date = ?,
+            current_queue_number = CASE WHEN ? = 1 THEN 0 ELSE current_queue_number END,
+            current_appointment_id = CASE WHEN ? = 1 THEN '' ELSE current_appointment_id END,
+            updated_at = ?
+           WHERE clinic_id = ?`,
+          operatingDate,
+          resetCurrent ? 1 : 0,
+          resetCurrent ? 1 : 0,
+          now,
+          clinicId
+        );
+        const updatedClinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+        clinicPatch = {
+          consultation_status: consultationStatus,
+          active_operating_date: operatingDate,
+          current_queue_number: updatedClinic?.current_queue_number || 0,
+          current_appointment_id: updatedClinic?.current_appointment_id || "",
+          extended_hours_note: cleanNote,
+          updated_at: now
+        };
+      }
+
+      const action =
+        consultationStatus === "PAUSED"
+          ? "CONSULTATION_PAUSED"
+          : consultationStatus === "IN_PROGRESS"
+            ? "CONSULTATION_RESUMED"
+            : consultationStatus === "FINISHED"
+              ? "CONSULTATION_FINISHED"
+              : "CONSULTATION_RESET";
+
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action,
+        target_id: effectiveDoctorId !== "legacy-primary" ? effectiveDoctorId : operatingDate,
+        details: `${doctor?.name || "Session"} -> ${consultationStatus}${cleanNote ? ` (${cleanNote})` : ""}`.slice(0, 300),
+        created_at: now
+      };
+
+      this.enqueueOutbox("DOCTOR_UPDATED", doSeq, {
+        clinicId,
+        doctorPatch,
+        clinicPatch,
+        auditLog
+      });
+
+      return { doctorId: effectiveDoctorId, operatingDate, consultationStatus, extendedNote: cleanNote || "" };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, operatingDate, result.doctorId, "SESSION_STATE_UPDATED", result);
+    return result;
+  }
+
+  async markAbsent(identity, { clinicId, appointmentId, doctorId = "", nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+      const effectiveDoctorId = doctorId || target.doctor_id || "legacy-primary";
+      const doctor = this.getTransactionalDoctor(effectiveDoctorId, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET queue_status = 'ABSENT', updated_at = ?, do_seq = ? WHERE id = ?",
+        now,
+        doSeq,
+        target.id
+      );
+
+      let doctorPatch = null;
+      if (doctor && doctor.current_appointment_id === target.id && effectiveDoctorId !== "legacy-primary") {
+        this.sql.exec(
+          "UPDATE do_doctors SET current_queue_number = 0, current_appointment_id = '', updated_at = ? WHERE doctor_id = ?",
+          now,
+          effectiveDoctorId
+        );
+        doctorPatch = { doctor_id: effectiveDoctorId, current_queue_number: 0, current_appointment_id: "", updated_at: now };
+      }
+
+      let clinicPatch = null;
+      if (clinic.current_appointment_id === target.id) {
+        this.sql.exec(
+          "UPDATE do_clinic_state SET current_queue_number = 0, current_appointment_id = '', updated_at = ? WHERE clinic_id = ?",
+          now,
+          clinicId
+        );
+        clinicPatch = { current_queue_number: 0, current_appointment_id: "", updated_at: now };
+      }
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: "ABSENT_MARKED",
+        target_id: target.id,
+        details: `${target.queue_label} marked absent / missed turn`,
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        doctorPatch,
+        clinicPatch,
+        auditLog
+      });
+
+      return { appointmentId: target.id, doctorId: effectiveDoctorId, operatingDate: target.operating_date, queueLabel: target.queue_label };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "PATIENT_ABSENT", result);
+    return result;
+  }
+
+  async markAbsentReturned(identity, { clinicId, appointmentId, nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+      const doctor = this.getTransactionalDoctor(target.doctor_id, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET queue_status = 'WAITING', arrived = 1, absent_return_priority = 1, updated_at = ?, do_seq = ? WHERE id = ?",
+        now,
+        doSeq,
+        target.id
+      );
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: "ABSENT_RETURNED",
+        target_id: target.id,
+        details: `${target.queue_label} returned and re-queued with return priority`,
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        auditLog
+      });
+
+      return { appointmentId: target.id, doctorId: target.doctor_id, operatingDate: target.operating_date, queueLabel: target.queue_label };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "ABSENT_RETURNED", result);
+    return result;
+  }
+
+  async toggleEmergencyPriority(identity, { clinicId, appointmentId, nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+      const doctor = this.getTransactionalDoctor(target.doctor_id, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      const nextFlag = target.emergency_priority === 1 ? 0 : 1;
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET emergency_priority = ?, updated_at = ?, do_seq = ? WHERE id = ?",
+        nextFlag,
+        now,
+        doSeq,
+        target.id
+      );
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: "EMERGENCY_TOGGLED",
+        target_id: target.id,
+        details: `${target.queue_label} emergencyPriority=${nextFlag === 1}`,
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        auditLog
+      });
+
+      return {
+        appointmentId: target.id,
+        emergencyPriority: nextFlag === 1,
+        doctorId: target.doctor_id,
+        operatingDate: target.operating_date
+      };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "EMERGENCY_TOGGLED", result);
+    return result;
+  }
+
+  async updateDoctorLocation(identity, { clinicId, doctorId = "", locationStatus, nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    const validLocs = new Set([
+      "IN_CLINIC",
+      "IN_TOWN",
+      "AVAILABLE_FOR_BOOKINGS",
+      "OUT_OF_TOWN",
+      "UNAVAILABLE",
+      "ON_LEAVE",
+      "TEMPORARILY_UNAVAILABLE",
+      "NOT_UPDATED"
+    ]);
+    if (!validLocs.has(String(locationStatus || ""))) {
+      throw new Error("INVALID_PARAMS");
+    }
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const effectiveDoctorId = doctorId || "legacy-primary";
+      const doctor = this.getTransactionalDoctor(effectiveDoctorId, clinic);
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
+      this.assertOutboxHealthy();
+
+      const doSeq = this.nextDoSeq();
+      let doctorPatch = null;
+      if (doctor && effectiveDoctorId !== "legacy-primary") {
+        this.sql.exec(
+          "UPDATE do_doctors SET current_location_status = ?, updated_at = ? WHERE doctor_id = ?",
+          locationStatus,
+          now,
+          effectiveDoctorId
+        );
+        doctorPatch = { doctor_id: effectiveDoctorId, current_location_status: locationStatus, updated_at: now };
+      }
+
+      let clinicPatch = null;
+      const docCountRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM do_doctors WHERE is_removed = 0").one();
+      if (effectiveDoctorId === "legacy-primary" || Number(docCountRow?.cnt || 0) <= 1 || doctor?.doctor_id === "DR001") {
+        clinicPatch = { doctor_location_status: locationStatus, updated_at: now };
+      }
+
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: "DOCTOR_LOCATION_UPDATED",
+        target_id: effectiveDoctorId !== "legacy-primary" ? effectiveDoctorId : clinicId,
+        details: `${doctor?.name || "Doctor"} -> ${locationStatus}`.slice(0, 300),
+        created_at: now
+      };
+
+      this.enqueueOutbox("DOCTOR_UPDATED", doSeq, {
+        clinicId,
+        doctorPatch,
+        clinicPatch,
+        auditLog
+      });
+
+      return { doctorId: effectiveDoctorId, locationStatus, operatingDate: currentIstDateKey() };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "DOCTOR_LOCATION_UPDATED", result);
+    return result;
+  }
+
+  async verifyArrivalAndPayment(
+    identity,
+    { clinicId, appointmentId, markArrived, paymentStatus, paymentMethod, paidAmountInr, refundedAmountInr = 0, paymentReference = "", nowIso }
+  ) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    if (!["PENDING", "INITIATED", "VERIFIED", "NOT_RECEIVED", "REFUNDED", "REVERSED"].includes(String(paymentStatus || ""))) {
+      throw new Error("INVALID_PAYMENT");
+    }
+    if (!["NONE", "UPI", "CASH"].includes(String(paymentMethod || ""))) {
+      throw new Error("INVALID_PAYMENT");
+    }
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const cleanPaid = Math.max(0, Math.min(50000, Math.trunc(Number(paidAmountInr || 0))));
+    const cleanRefund =
+      paymentStatus === "REFUNDED" || paymentStatus === "REVERSED"
+        ? Math.max(0, Math.min(50000, Math.trunc(Number(refundedAmountInr || 0))))
+        : 0;
+    const cleanRef = String(paymentReference || "").trim().slice(0, 80);
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const actorRole = this.requireReceptionistOrOwner(clinic, identity.uid);
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+      this.assertOutboxHealthy();
+
+      const nextArrived =
+        target.queue_status !== "COMPLETED" && target.queue_status !== "CANCELLED"
+          ? markArrived
+            ? 1
+            : 0
+          : target.arrived;
+      const doSeq = this.nextDoSeq();
+
+      this.sql.exec(
+        `UPDATE do_appointments SET
+          payment_status = ?, payment_method = ?, paid_amount_inr = ?, refunded_amount_inr = ?,
+          payment_reference = ?, payment_updated_by_uid = ?, payment_updated_at = ?,
+          arrived = ?, updated_at = ?, do_seq = ?
+         WHERE id = ?`,
+        paymentStatus,
+        paymentMethod,
+        cleanPaid,
+        cleanRefund,
+        cleanRef,
+        identity.uid,
+        now,
+        nextArrived,
+        now,
+        doSeq,
+        target.id
+      );
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditAction =
+        paymentStatus === "REFUNDED"
+          ? "PAYMENT_REFUNDED"
+          : paymentStatus === "REVERSED"
+            ? "PAYMENT_REVERSED"
+            : "PAYMENT_VERIFIED";
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: actorRole,
+        action: auditAction,
+        target_id: target.id,
+        details: `${target.queue_label} pay=${paymentStatus}/${paymentMethod} paid=INR ${cleanPaid} refund=INR ${cleanRefund}${cleanRef ? ` ref=${cleanRef}` : ""}`.slice(0, 300),
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        auditLog
+      });
+
+      return {
+        appointmentId: target.id,
+        paymentStatus,
+        paymentMethod,
+        paidAmountInr: cleanPaid,
+        refundedAmountInr: cleanRefund,
+        arrived: nextArrived === 1,
+        doctorId: target.doctor_id,
+        operatingDate: target.operating_date
+      };
+    });
+
+    await this.flushOutboxBestEffort();
+    this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "PAYMENT_UPDATED", result);
+    return result;
+  }
+
+  async markUpiPaymentInitiated(identity, { clinicId, appointmentId, nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+
+      const memberRole = this.resolveMemberRole(clinic, identity.uid);
+      if (target.booked_by_uid !== identity.uid && !memberRole) {
+        throw new Error("FORBIDDEN");
+      }
+
+      if (target.payment_status !== "PENDING") {
+        return {
+          appointmentId: target.id,
+          paymentStatus: target.payment_status,
+          doctorId: target.doctor_id,
+          operatingDate: target.operating_date,
+          unchanged: true
+        };
+      }
+
+      this.assertOutboxHealthy();
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET payment_status = 'INITIATED', payment_method = 'UPI', updated_at = ?, do_seq = ? WHERE id = ?",
+        now,
+        doSeq,
+        target.id
+      );
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        auditLog: null
+      });
+
+      return {
+        appointmentId: target.id,
+        paymentStatus: "INITIATED",
+        doctorId: target.doctor_id,
+        operatingDate: target.operating_date,
+        unchanged: false
+      };
+    });
+
+    if (!result.unchanged) {
+      await this.flushOutboxBestEffort();
+      this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "PAYMENT_UPDATED", result);
+    }
+    return result;
+  }
+
+  async cancelAppointment(identity, { clinicId, appointmentId, nowIso }) {
+    this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
+    await this.ensureHydrated(clinicId);
+    const now = nowIso || new Date().toISOString();
+
+    const result = this.ctx.storage.transactionSync(() => {
+      const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
+      if (!clinic) throw new Error("CLINIC_NOT_FOUND");
+      const target = this.sql.exec("SELECT * FROM do_appointments WHERE id = ? AND clinic_id = ?", appointmentId, clinicId).one();
+      if (!target) throw new Error("APPOINTMENT_NOT_FOUND");
+
+      const memberRole = this.resolveMemberRole(clinic, identity.uid);
+      if (target.booked_by_uid !== identity.uid && !memberRole) {
+        throw new Error("FORBIDDEN");
+      }
+      if (target.queue_status === "COMPLETED") {
+        throw new Error("APPOINTMENT_ALREADY_COMPLETED");
+      }
+      if (target.queue_status === "CANCELLED") {
+        return {
+          appointmentId: target.id,
+          queueStatus: "CANCELLED",
+          doctorId: target.doctor_id,
+          operatingDate: target.operating_date,
+          unchanged: true
+        };
+      }
+
+      this.assertOutboxHealthy();
+      const doSeq = this.nextDoSeq();
+      this.sql.exec(
+        "UPDATE do_appointments SET queue_status = 'CANCELLED', cancelled_at = ?, updated_at = ?, do_seq = ? WHERE id = ?",
+        now,
+        now,
+        doSeq,
+        target.id
+      );
+
+      let doctorPatch = null;
+      if (target.doctor_id && target.doctor_id !== "legacy-primary") {
+        const doc = this.getTransactionalDoctor(target.doctor_id, clinic);
+        if (doc && doc.current_appointment_id === target.id) {
+          this.sql.exec(
+            "UPDATE do_doctors SET current_queue_number = 0, current_appointment_id = '', updated_at = ? WHERE doctor_id = ?",
+            now,
+            target.doctor_id
+          );
+          doctorPatch = { doctor_id: target.doctor_id, current_queue_number: 0, current_appointment_id: "", updated_at: now };
+        }
+      }
+
+      let clinicPatch = null;
+      if (clinic.current_appointment_id === target.id) {
+        this.sql.exec(
+          "UPDATE do_clinic_state SET current_queue_number = 0, current_appointment_id = '', updated_at = ? WHERE clinic_id = ?",
+          now,
+          clinicId
+        );
+        clinicPatch = { current_queue_number: 0, current_appointment_id: "", updated_at: now };
+      }
+
+      const updatedAppointment = this.sql.exec("SELECT * FROM do_appointments WHERE id = ?", target.id).one();
+      const auditLog = {
+        clinic_id: clinicId,
+        id: randomUUID().replace(/-/g, ""),
+        actor_uid: identity.uid,
+        actor_role: memberRole || "PATIENT",
+        action: "APPOINTMENT_CANCELLED",
+        target_id: target.id,
+        details: `${target.queue_label} cancelled by ${memberRole || "PATIENT"}`,
+        created_at: now
+      };
+
+      this.enqueueOutbox("APPOINTMENT_STATUS_UPDATED", doSeq, {
+        clinicId,
+        appointment: updatedAppointment,
+        doctorPatch,
+        clinicPatch,
+        auditLog
+      });
+
+      return {
+        appointmentId: target.id,
+        queueStatus: "CANCELLED",
+        doctorId: target.doctor_id,
+        operatingDate: target.operating_date,
+        unchanged: false
+      };
+    });
+
+    if (!result.unchanged) {
+      await this.flushOutboxBestEffort();
+      this.broadcastQueueUpdate(clinicId, result.operatingDate, result.doctorId, "APPOINTMENT_CANCELLED", result);
+    }
     return result;
   }
 
@@ -1870,6 +2721,10 @@ export class ClinicQueueRoom {
         return json({ error: "INVALID_PARAMS" }, 400);
       }
 
+      if (clinicId) {
+        await this.ensureHydrated(clinicId);
+      }
+
       const clinic = clinicId
         ? this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one()
         : this.sql.exec("SELECT * FROM do_clinic_state LIMIT 1").one();
@@ -1900,6 +2755,15 @@ export class ClinicQueueRoom {
     }
 
     try {
+      const clinicIdParam = url.searchParams.get("clinicId") || "";
+      if (clinicIdParam && url.pathname === "/snapshot" && request.method === "GET") {
+        await this.ensureHydrated(clinicIdParam);
+        const operatingDate = url.searchParams.get("operatingDate") || "";
+        const doctorId = url.searchParams.get("doctorId") || "";
+        const snapshot = this.getDoctorQueueSnapshot(operatingDate, doctorId);
+        return json({ snapshot });
+      }
+
       if (url.pathname === "/snapshot" && request.method === "GET") {
         const operatingDate = url.searchParams.get("operatingDate") || "";
         const doctorId = url.searchParams.get("doctorId") || "";
@@ -1910,6 +2774,7 @@ export class ClinicQueueRoom {
       if (url.pathname === "/sync-membership" && request.method === "POST") {
         const body = await request.json();
         if (!body?.uid) return json({ error: "INVALID_PARAMS" }, 400);
+        if (body.clinicId) await this.ensureHydrated(body.clinicId);
         this.sql.exec(
           `INSERT OR REPLACE INTO do_memberships (uid, is_owner, is_staff, is_doctor, is_receptionist, active)
            VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1923,27 +2788,123 @@ export class ClinicQueueRoom {
         return json({ synced: true });
       }
 
+      if (url.pathname === "/sync-from-d1" && request.method === "POST") {
+        const body = await request.json();
+        if (!body?.clinicId || !this.env?.DB) return json({ error: "INVALID_PARAMS" }, 400);
+        const hydrated = await this.hydrateFromD1(this.env.DB, body.clinicId, { forceReload: true });
+        return json({ synced: true, hydrated });
+      }
+
+      if (url.pathname === "/broadcast" && request.method === "POST") {
+        const body = await request.json();
+        if (body?.clinicId) {
+          this.broadcastQueueUpdate(
+            body.clinicId,
+            body.operatingDate || currentIstDateKey(),
+            body.doctorId || "",
+            body.eventType || "CLINIC_STATE_UPDATED",
+            body.summary || {}
+          );
+        }
+        return json({ ok: true });
+      }
+
       if (url.pathname === "/book-online" && request.method === "POST") {
         const body = await request.json();
         const result = await this.bookOnline(body.identity, body.input, body.options || {});
-        return json({ result });
+        if (!result.bookingConfirmed) {
+          const status =
+            result.error === "CLINIC_NOT_FOUND" ? 404 :
+            result.error === "DAILY_CAPACITY_FULL" ? 409 :
+            result.error === "UNAUTHENTICATED" ? 401 : 400;
+          return json({ error: result.error, booking: result }, status);
+        }
+        return json({ booking: result, result }, 201);
       }
 
       if (url.pathname === "/book-walk-in" && request.method === "POST") {
         const body = await request.json();
         const result = await this.bookWalkIn(body.identity, body.input, body.options || {});
-        return json({ result });
+        if (!result.bookingConfirmed) {
+          const status =
+            result.error === "CLINIC_NOT_FOUND" ? 404 :
+            result.error === "FORBIDDEN" ? 403 :
+            result.error === "UNAUTHENTICATED" ? 401 :
+            result.error === "DAILY_CAPACITY_FULL" ? 409 : 400;
+          return json({ error: result.error, booking: result }, status);
+        }
+        return json({ booking: result, result }, 201);
       }
 
       if (url.pathname === "/reassign" && request.method === "POST") {
         const body = await request.json();
         const result = await this.reassignAppointment(body.identity, body.clinicId, body.input, body.options || {});
-        return json({ result });
+        return json({ reassignment: result, result });
       }
 
       if (url.pathname === "/call-next" && request.method === "POST") {
         const body = await request.json();
         const result = await this.callNextPatient(body.identity, body);
+        return json({ called: result, result });
+      }
+
+      if (url.pathname === "/start-consultation" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.startConsultation(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/complete-consultation" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.completeConsultation(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/session-state" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.updateSessionState(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/mark-absent" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.markAbsent(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/mark-absent-returned" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.markAbsentReturned(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/toggle-emergency" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.toggleEmergencyPriority(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/doctor-location" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.updateDoctorLocation(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/verify-payment" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.verifyArrivalAndPayment(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/mark-upi-initiated" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.markUpiPaymentInitiated(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/cancel-appointment" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.cancelAppointment(body.identity, body);
         return json({ result });
       }
 
@@ -1955,7 +2916,11 @@ export class ClinicQueueRoom {
       return json({ error: "DO_ROUTE_NOT_FOUND" }, 404);
     } catch (err) {
       const code = err?.message || "DO_REQUEST_FAILED";
-      const status = code === "UNAUTHENTICATED" ? 401 : code === "FORBIDDEN" ? 403 : 400;
+      const status =
+        code === "UNAUTHENTICATED" ? 401 :
+        code === "FORBIDDEN" ? 403 :
+        code === "CLINIC_NOT_FOUND" || code === "APPOINTMENT_NOT_FOUND" ? 404 :
+        code === "DOCTOR_ALREADY_IN_CONSULTATION" || code === "DAILY_CAPACITY_FULL" ? 409 : 400;
       return json({ error: code }, status);
     }
   }

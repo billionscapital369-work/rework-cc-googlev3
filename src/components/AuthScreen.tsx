@@ -1,19 +1,24 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { AppLanguage } from '../domain/models';
 import { LocalizedStrings } from '../localization/strings';
 import { LanguageSwitcher } from './StatusComponents';
 import { DemoPersona, DEMO_USERS } from '../services/clinicRepository';
 import { isFirebaseConfigured } from '../services/firebaseClient';
+import { isCloudflareBackendEnabled } from '../services/backendConfig';
 import {
   AlertTriangle,
   Building2,
   ClipboardList,
+  KeyRound,
   LogOut,
+  Mail,
   RefreshCw,
   ShieldCheck,
   Stethoscope,
   UserCheck,
 } from 'lucide-react';
+
+type CfAuthMode = 'LOGIN' | 'REGISTER' | 'RESET' | 'CLAIM';
 
 export const AuthScreen: React.FC<{
   strings: LocalizedStrings;
@@ -22,6 +27,10 @@ export const AuthScreen: React.FC<{
   isSigningIn: boolean;
   authError: string | null;
   onGoogleSignIn: () => void;
+  onCloudflareSignIn?: (email: string, password: string) => Promise<void>;
+  onCloudflareRegister?: (email: string, password: string) => Promise<void>;
+  onCloudflareResetPassword?: (resetToken: string, newPassword: string) => Promise<void>;
+  onCloudflareClaimAccount?: (params: { claimToken: string; idToken: string; newPassword: string }) => Promise<void>;
   onEnterDemoMode: (persona: DemoPersona) => void;
 }> = ({
   strings,
@@ -30,8 +39,21 @@ export const AuthScreen: React.FC<{
   isSigningIn,
   authError,
   onGoogleSignIn,
+  onCloudflareSignIn,
+  onCloudflareRegister,
+  onCloudflareResetPassword,
+  onCloudflareClaimAccount,
   onEnterDemoMode,
 }) => {
+  const useCloudflare = isCloudflareBackendEnabled();
+  const [cfMode, setCfMode] = useState<CfAuthMode>('LOGIN');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [claimToken, setClaimToken] = useState('');
+  const [idToken, setIdToken] = useState('');
+  const [localMsg, setLocalMsg] = useState<string | null>(null);
+
   const personas: { id: DemoPersona; title: string; subtitle: string; icon: React.ReactNode }[] = [
     {
       id: 'ADMIN_OWNER',
@@ -59,6 +81,26 @@ export const AuthScreen: React.FC<{
     },
   ];
 
+  const handleCloudflareSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalMsg(null);
+    if (cfMode === 'LOGIN' && onCloudflareSignIn) {
+      await onCloudflareSignIn(email, password);
+    } else if (cfMode === 'REGISTER' && onCloudflareRegister) {
+      await onCloudflareRegister(email, password);
+    } else if (cfMode === 'RESET' && onCloudflareResetPassword) {
+      await onCloudflareResetPassword(resetToken, password);
+      setLocalMsg('Password updated. Sign in with your new password.');
+      setCfMode('LOGIN');
+      setPassword('');
+    } else if (cfMode === 'CLAIM' && onCloudflareClaimAccount) {
+      await onCloudflareClaimAccount({ claimToken, idToken, newPassword: password });
+      setLocalMsg('Account claimed. Sign in with your email and new password.');
+      setCfMode('LOGIN');
+      setPassword('');
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#F5FAFC] flex flex-col justify-between p-4 sm:p-6">
       <div className="mx-auto w-full max-w-2xl flex justify-end">
@@ -81,27 +123,156 @@ export const AuthScreen: React.FC<{
           <p className="text-sm text-[#526A78] leading-relaxed">{strings.signInBody}</p>
         </div>
 
-        {authError && (
-          <div className="rounded-xl border border-[#F5B7B7] bg-[#FDE4E4] p-3 text-sm text-[#B91C1C]">
-            {authError}
+        {(authError || localMsg) && (
+          <div
+            className={`rounded-xl border p-3 text-sm ${
+              authError
+                ? 'border-[#F5B7B7] bg-[#FDE4E4] text-[#B91C1C]'
+                : 'border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]'
+            }`}
+          >
+            {authError || localMsg}
           </div>
         )}
 
-        <div className="space-y-2.5">
-          <button
-            type="button"
-            disabled={!isFirebaseConfigured || isSigningIn}
-            onClick={onGoogleSignIn}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#087F8C] px-4 py-3 text-sm font-semibold text-white hover:bg-[#066974] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            {isSigningIn ? 'Signing in…' : strings.signInWithGoogle}
-          </button>
-          {!isFirebaseConfigured && (
-            <p className="text-xs text-[#526A78] text-center">
-              Configure <code className="font-mono-tabular">VITE_FIREBASE_*</code> in <code className="font-mono-tabular">.env</code> to connect your live Firebase clinic project, or launch the full local clinic sandbox below.
-            </p>
-          )}
-        </div>
+        {useCloudflare ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-4 gap-1.5 rounded-xl bg-[#F5FAFC] p-1 border border-[#D2E0E6]">
+              {(
+                [
+                  ['LOGIN', 'Sign In'],
+                  ['REGISTER', 'Register'],
+                  ['RESET', 'Reset'],
+                  ['CLAIM', 'Claim'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setCfMode(key);
+                    setLocalMsg(null);
+                  }}
+                  className={`rounded-lg py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    cfMode === key ? 'bg-[#087F8C] text-white' : 'text-[#526A78] hover:text-[#172B3A]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={(e) => void handleCloudflareSubmit(e)} className="space-y-3">
+              {(cfMode === 'LOGIN' || cfMode === 'REGISTER') && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#172B3A] mb-1">Email</label>
+                  <div className="relative">
+                    <Mail className="h-4 w-4 text-[#526A78] absolute left-3 top-3" />
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="doctor@clinic.in"
+                      className="w-full rounded-xl border border-[#D2E0E6] bg-white pl-9 pr-3 py-2.5 text-sm text-[#172B3A] focus:outline-none focus:border-[#087F8C]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cfMode === 'RESET' && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#172B3A] mb-1">Password Reset Token</label>
+                  <input
+                    type="text"
+                    required
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    placeholder="pr_...token"
+                    className="w-full rounded-xl border border-[#D2E0E6] bg-white px-3 py-2.5 text-sm text-[#172B3A] focus:outline-none focus:border-[#087F8C]"
+                  />
+                </div>
+              )}
+
+              {cfMode === 'CLAIM' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172B3A] mb-1">Migration Claim Token</label>
+                    <input
+                      type="text"
+                      required
+                      value={claimToken}
+                      onChange={(e) => setClaimToken(e.target.value)}
+                      placeholder="ac_...token"
+                      className="w-full rounded-xl border border-[#D2E0E6] bg-white px-3 py-2.5 text-sm text-[#172B3A] focus:outline-none focus:border-[#087F8C]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172B3A] mb-1">Verified Google ID Token</label>
+                    <input
+                      type="text"
+                      required
+                      value={idToken}
+                      onChange={(e) => setIdToken(e.target.value)}
+                      placeholder="Paste Google OIDC ID token"
+                      className="w-full rounded-xl border border-[#D2E0E6] bg-white px-3 py-2.5 text-sm text-[#172B3A] focus:outline-none focus:border-[#087F8C]"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-[#172B3A] mb-1">
+                  {cfMode === 'LOGIN' ? 'Password' : 'New Password (min 8 chars)'}
+                </label>
+                <div className="relative">
+                  <KeyRound className="h-4 w-4 text-[#526A78] absolute left-3 top-3" />
+                  <input
+                    type="password"
+                    required
+                    minLength={cfMode === 'LOGIN' ? 1 : 8}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full rounded-xl border border-[#D2E0E6] bg-white pl-9 pr-3 py-2.5 text-sm text-[#172B3A] focus:outline-none focus:border-[#087F8C]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSigningIn}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#087F8C] px-4 py-3 text-sm font-semibold text-white hover:bg-[#066974] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {isSigningIn
+                  ? 'Authenticating…'
+                  : cfMode === 'LOGIN'
+                    ? 'Sign In to ClinicQueue'
+                    : cfMode === 'REGISTER'
+                      ? 'Create Patient Account'
+                      : cfMode === 'RESET'
+                        ? 'Reset Password'
+                        : 'Claim Migrated Account'}
+              </button>
+            </form>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              disabled={!isFirebaseConfigured || isSigningIn}
+              onClick={onGoogleSignIn}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#087F8C] px-4 py-3 text-sm font-semibold text-white hover:bg-[#066974] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {isSigningIn ? 'Signing in…' : strings.signInWithGoogle}
+            </button>
+            {!isFirebaseConfigured && (
+              <p className="text-xs text-[#526A78] text-center">
+                Configure <code className="font-mono-tabular">VITE_FIREBASE_*</code> in <code className="font-mono-tabular">.env</code> to connect your live Firebase clinic project, or launch the full local clinic sandbox below.
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="border-t border-[#D2E0E6] pt-5 space-y-3">
           <div className="flex items-center justify-between">

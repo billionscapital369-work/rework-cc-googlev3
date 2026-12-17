@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.domain.LicenceVerificationOutcome
+import com.example.domain.LicenseSessionEvaluator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -12,6 +14,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -130,8 +133,9 @@ class KeystoreEncryptedTokenStore(context: Context) : CloudflareTokenStore {
  * Implements:
  *   - Encrypted Keystore-backed session storage (zero plaintext token storage)
  *   - Mutex-synchronized single-flight refresh rotation (prevents concurrent reuse detection)
- *   - Aligned auth contract (`user` nested profile + `expiresIn` + PATIENT-only registration + staff invitations)
- *   - Clinics, doctors, date availability, online/walk-in bookings, queue control, and daily reports
+ *   - Full REST API parity with Cloudflare Worker (auth, licence verification, clinics, doctors,
+ *     receptionists, availability plans, online/walk-in bookings, consultation controls, payments,
+ *     outreach/voice alerts, patient directory restore, daily close)
  *   - Strict fail-closed semantics (never silently falls back to unencrypted prefs or mock data)
  */
 class CloudflareRepository(
@@ -159,6 +163,10 @@ class CloudflareRepository(
         get() = tokenStore.get(KEY_USER_UID)
         private set(value) = tokenStore.put(KEY_USER_UID, value)
 
+    var currentUserEmail: String?
+        get() = tokenStore.get(KEY_USER_EMAIL)
+        private set(value) = tokenStore.put(KEY_USER_EMAIL, value)
+
     var currentUserRole: String?
         get() = tokenStore.get(KEY_USER_ROLE)
         private set(value) = tokenStore.put(KEY_USER_ROLE, value)
@@ -170,6 +178,9 @@ class CloudflareRepository(
     var tokenExpiresAtMs: Long
         get() = tokenStore.get(KEY_TOKEN_EXPIRES_AT)?.toLongOrNull() ?: 0L
         private set(value) = tokenStore.put(KEY_TOKEN_EXPIRES_AT, value.toString())
+
+    fun hasStoredSession(): Boolean =
+        !accessToken.isNullOrBlank() && !currentUserUid.isNullOrBlank()
 
     fun clearSession() {
         tokenStore.clear()
@@ -199,11 +210,10 @@ class CloudflareRepository(
             "Content-Type" to "application/json; charset=utf-8",
             "Accept" to "application/json"
         )
-        if (requireAuth) {
-            if (sentAccessToken.isNullOrBlank()) {
-                throw IllegalStateException("UNAUTHENTICATED")
-            }
+        if (!sentAccessToken.isNullOrBlank()) {
             headers["Authorization"] = "Bearer $sentAccessToken"
+        } else if (requireAuth) {
+            throw IllegalStateException("UNAUTHENTICATED")
         }
 
         val (responseCode, responseText) = transport.execute(fullUrl, method, headers, bodyJson?.toString())
@@ -231,7 +241,7 @@ class CloudflareRepository(
         json
     }
 
-    private suspend fun refreshTokensInternal(failedAccessToken: String?): Boolean = refreshMutex.withLock {
+    internal suspend fun refreshTokensInternal(failedAccessToken: String? = accessToken): Boolean = refreshMutex.withLock {
         val latestAccess = accessToken
         if (!latestAccess.isNullOrBlank() && failedAccessToken != null && latestAccess != failedAccessToken) {
             return@withLock true
@@ -266,7 +276,7 @@ class CloudflareRepository(
     }
 
     // -------------------------------------------------------------------------
-    // 1. Authentication & Clinic Staff Invitations
+    // 1. Authentication, Account Recovery & Master Licence Verification
     // -------------------------------------------------------------------------
     suspend fun register(email: String, password: String): JSONObject {
         val body = JSONObject().apply {
@@ -291,6 +301,7 @@ class CloudflareRepository(
 
         val userObj = res.optJSONObject("user")
         val uid = userObj?.optString("uid")?.takeIf { it.isNotBlank() } ?: res.optString("uid")
+        val resolvedEmail = userObj?.optString("email")?.takeIf { it.isNotBlank() } ?: email.trim()
         val role = userObj?.optString("role")?.takeIf { it.isNotBlank() } ?: res.optString("role")
         val clinicId = userObj?.optString("clinicId")?.takeIf { it.isNotBlank() }
         val expiresInSec = res.optLong("expiresIn", 900L)
@@ -298,15 +309,84 @@ class CloudflareRepository(
         accessToken = parsedAccess
         refreshToken = parsedRefresh
         currentUserUid = uid.takeIf { it.isNotBlank() }
+        currentUserEmail = resolvedEmail.takeIf { it.isNotBlank() }
         currentUserRole = role.takeIf { it.isNotBlank() }
         currentClinicId = clinicId
         tokenExpiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L
         return res
     }
 
+    suspend fun requestPasswordReset(email: String): JSONObject {
+        val body = JSONObject().apply { put("email", email.trim()) }
+        return executeHttpRequest("/v1/auth/request-reset", "POST", body, requireAuth = false)
+    }
+
+    suspend fun resetPassword(token: String, newPassword: String): JSONObject {
+        val body = JSONObject().apply {
+            put("token", token.trim())
+            put("newPassword", newPassword)
+        }
+        return executeHttpRequest("/v1/auth/reset-password", "POST", body, requireAuth = false)
+    }
+
+    suspend fun claimAccount(claimToken: String, newPassword: String? = null): JSONObject {
+        val body = JSONObject().apply {
+            put("token", claimToken.trim())
+            if (!newPassword.isNullOrBlank()) put("password", newPassword)
+        }
+        val res = executeHttpRequest("/v1/auth/claim-link", "POST", body, requireAuth = false)
+        val parsedAccess = res.optString("accessToken")
+        val parsedRefresh = res.optString("refreshToken")
+        val userObj = res.optJSONObject("user")
+        if (parsedAccess.isNotBlank() && parsedRefresh.isNotBlank() && userObj != null) {
+            accessToken = parsedAccess
+            refreshToken = parsedRefresh
+            currentUserUid = userObj.optString("uid").takeIf { it.isNotBlank() }
+            currentUserEmail = userObj.optString("email").takeIf { it.isNotBlank() }
+            currentUserRole = userObj.optString("role").takeIf { it.isNotBlank() }
+            currentClinicId = userObj.optString("clinicId").takeIf { it.isNotBlank() }
+            tokenExpiresAtMs = System.currentTimeMillis() + res.optLong("expiresIn", 900L) * 1000L
+        }
+        return res
+    }
+
     suspend fun acceptStaffInvitation(inviteToken: String): JSONObject {
         val body = JSONObject().apply { put("inviteToken", inviteToken.trim()) }
         return executeHttpRequest("/v1/auth/invitations/accept", "POST", body, requireAuth = true)
+    }
+
+    suspend fun restoreSession(): Boolean {
+        if (accessToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return false
+        return try {
+            val me = getCurrentUser()
+            val userObj = me.optJSONObject("user") ?: return false
+            val uid = userObj.optString("uid")
+            if (uid.isBlank()) return false
+            currentUserUid = uid
+            userObj.optString("email").takeIf { it.isNotBlank() }?.let { currentUserEmail = it }
+            userObj.optString("role").takeIf { it.isNotBlank() }?.let { currentUserRole = it }
+            userObj.optString("clinicId").takeIf { it.isNotBlank() }?.let { currentClinicId = it }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun verifyLicenceStatus(): LicenceVerificationOutcome = withContext(Dispatchers.IO) {
+        try {
+            requireCloudflareReady()
+            val headers = mapOf("Accept" to "application/json")
+            val (status, body) = transport.execute("$cleanBaseUrl/v1/licence/status", "GET", headers, null)
+            LicenseSessionEvaluator.evaluateSessionHttpResponse(status, body)
+        } catch (_: IOException) {
+            LicenceVerificationOutcome.TemporaryFailure(
+                "Cannot reach ClinicQueue licence service. Check your internet connection and retry."
+            )
+        } catch (ex: Exception) {
+            LicenceVerificationOutcome.TemporaryFailure(
+                ex.message ?: "ClinicQueue licence verification could not complete. Please retry."
+            )
+        }
     }
 
     suspend fun logout() {
@@ -336,7 +416,7 @@ class CloudflareRepository(
     }
 
     // -------------------------------------------------------------------------
-    // 2. Clinics & Doctors Directory
+    // 2. Clinics, Full Clinic State, Doctors & Staff Directory
     // -------------------------------------------------------------------------
     suspend fun listClinics(): JSONArray {
         val res = executeHttpRequest("/v1/clinics", "GET", requireAuth = false)
@@ -349,10 +429,87 @@ class CloudflareRepository(
         return res.optJSONObject("clinic") ?: JSONObject()
     }
 
+    suspend fun createClinic(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/clinics", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun updateClinic(clinicId: String, payload: JSONObject): JSONObject {
+        val encoded = URLEncoder.encode(clinicId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encoded", "PATCH", payload, requireAuth = true)
+    }
+
+    suspend fun getClinicState(clinicId: String, operatingDate: String): JSONObject {
+        val encoded = URLEncoder.encode(clinicId, "UTF-8")
+        val cleanDate = dateKeySanitized(operatingDate)
+        val suffix = if (cleanDate.isNotBlank()) "?operatingDate=${URLEncoder.encode(cleanDate, "UTF-8")}" else ""
+        return executeHttpRequest("/v1/clinics/$encoded/state$suffix", "GET", requireAuth = false)
+    }
+
     suspend fun getDoctors(clinicId: String): JSONArray {
         val encoded = URLEncoder.encode(clinicId, "UTF-8")
         val res = executeHttpRequest("/v1/clinics/$encoded/doctors", "GET", requireAuth = false)
         return res.optJSONArray("doctors") ?: JSONArray()
+    }
+
+    suspend fun saveDoctor(clinicId: String, payload: JSONObject): JSONObject {
+        val encoded = URLEncoder.encode(clinicId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encoded/doctors", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun setDoctorActive(clinicId: String, doctorId: String, active: Boolean): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val encD = URLEncoder.encode(doctorId, "UTF-8")
+        val body = JSONObject().put("active", active)
+        return executeHttpRequest("/v1/clinics/$encC/doctors/$encD/active", "PATCH", body, requireAuth = true)
+    }
+
+    suspend fun removeDoctor(clinicId: String, doctorId: String): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val encD = URLEncoder.encode(doctorId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encC/doctors/$encD", "DELETE", null, requireAuth = true)
+    }
+
+    suspend fun updateDoctorLocation(clinicId: String, doctorId: String, locationStatus: String): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val encD = URLEncoder.encode(doctorId, "UTF-8")
+        val body = JSONObject().put("locationStatus", locationStatus)
+        return executeHttpRequest("/v1/clinics/$encC/doctors/$encD/location", "PATCH", body, requireAuth = true)
+    }
+
+    suspend fun saveDoctorAvailability(clinicId: String, doctorId: String, payload: JSONObject): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val encD = URLEncoder.encode(doctorId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encC/doctors/$encD/availability", "PUT", payload, requireAuth = true)
+    }
+
+    suspend fun resetDoctorAvailability(clinicId: String, doctorId: String, dateKeys: List<String>): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val encD = URLEncoder.encode(doctorId, "UTF-8")
+        val body = JSONObject().put("dateKeys", JSONArray(dateKeys))
+        return executeHttpRequest("/v1/clinics/$encC/doctors/$encD/availability", "DELETE", body, requireAuth = true)
+    }
+
+    suspend fun saveClinicAvailability(clinicId: String, payload: JSONObject): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encC/availability", "PUT", payload, requireAuth = true)
+    }
+
+    suspend fun resetClinicAvailability(clinicId: String, dateKeys: List<String>): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val body = JSONObject().put("dateKeys", JSONArray(dateKeys))
+        return executeHttpRequest("/v1/clinics/$encC/availability", "DELETE", body, requireAuth = true)
+    }
+
+    suspend fun saveReceptionist(clinicId: String, payload: JSONObject): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encC/receptionists", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun setReceptionistActive(clinicId: String, recId: String, active: Boolean): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val encR = URLEncoder.encode(recId, "UTF-8")
+        val body = JSONObject().put("active", active)
+        return executeHttpRequest("/v1/clinics/$encC/receptionists/$encR/active", "PATCH", body, requireAuth = true)
     }
 
     suspend fun getAvailability(clinicId: String, doctorId: String, dateKey: String): JSONObject {
@@ -364,8 +521,13 @@ class CloudflareRepository(
     }
 
     // -------------------------------------------------------------------------
-    // 3. Queue & Bookings
+    // 3. Bookings, Queue Controls & Payments
     // -------------------------------------------------------------------------
+    suspend fun getMyAppointments(): JSONArray {
+        val res = executeHttpRequest("/v1/appointments/mine", "GET", requireAuth = true)
+        return res.optJSONArray("appointments") ?: JSONArray()
+    }
+
     suspend fun bookOnline(bookingPayload: JSONObject): JSONObject {
         val res = executeHttpRequest("/v1/bookings/online", "POST", bookingPayload, requireAuth = true)
         return res.optJSONObject("booking") ?: res
@@ -379,6 +541,47 @@ class CloudflareRepository(
     suspend fun reassignAppointment(reassignPayload: JSONObject): JSONObject {
         val res = executeHttpRequest("/v1/appointments/reassign", "POST", reassignPayload, requireAuth = true)
         return res.optJSONObject("reassignment") ?: res
+    }
+
+    suspend fun startConsultation(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/queue/start-consultation", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun completeConsultation(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/queue/complete-consultation", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun updateSessionState(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/queue/session-state", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun markAbsent(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/queue/mark-absent", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun markAbsentReturned(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/queue/mark-absent-returned", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun toggleEmergency(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/queue/toggle-emergency", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun verifyPayment(payload: JSONObject): JSONObject {
+        return executeHttpRequest("/v1/appointments/verify-payment", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun markUpiInitiated(clinicId: String, appointmentId: String): JSONObject {
+        val body = JSONObject().put("clinicId", clinicId).put("appointmentId", appointmentId)
+        return executeHttpRequest("/v1/appointments/mark-upi-initiated", "POST", body, requireAuth = true)
+    }
+
+    suspend fun cancelAppointment(clinicId: String, appointmentId: String, reason: String = ""): JSONObject {
+        val body = JSONObject()
+            .put("clinicId", clinicId)
+            .put("appointmentId", appointmentId)
+            .put("reason", reason)
+        return executeHttpRequest("/v1/appointments/cancel", "POST", body, requireAuth = true)
     }
 
     suspend fun callNextPatient(clinicId: String, doctorId: String, operatingDate: String): JSONObject {
@@ -401,8 +604,24 @@ class CloudflareRepository(
     }
 
     // -------------------------------------------------------------------------
-    // 4. Daily Close & Reports
+    // 4. Outreach, Patient Restore, Daily Close & Reports
     // -------------------------------------------------------------------------
+    suspend fun restorePatients(clinicId: String, patients: JSONArray): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        val body = JSONObject().put("patients", patients)
+        return executeHttpRequest("/v1/clinics/$encC/patients/restore", "POST", body, requireAuth = true)
+    }
+
+    suspend fun sendCampaign(clinicId: String, payload: JSONObject): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encC/campaigns", "POST", payload, requireAuth = true)
+    }
+
+    suspend fun dispatchVoiceAlerts(clinicId: String, payload: JSONObject): JSONObject {
+        val encC = URLEncoder.encode(clinicId, "UTF-8")
+        return executeHttpRequest("/v1/clinics/$encC/voice-alerts", "POST", payload, requireAuth = true)
+    }
+
     suspend fun closeDailyRegister(clinicId: String, operatingDate: String): JSONObject {
         val body = JSONObject().apply {
             put("clinicId", clinicId)
@@ -426,6 +645,7 @@ class CloudflareRepository(
         private const val KEY_ACCESS_TOKEN = "access_token"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_USER_UID = "user_uid"
+        private const val KEY_USER_EMAIL = "user_email"
         private const val KEY_USER_ROLE = "user_role"
         private const val KEY_USER_CLINIC_ID = "user_clinic_id"
         private const val KEY_TOKEN_EXPIRES_AT = "token_expires_at"
@@ -437,7 +657,7 @@ class CloudflareRepository(
                 readTimeout = 15000
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
-            if (bodyJson != null && (method == "POST" || method == "PUT" || method == "PATCH")) {
+            if (bodyJson != null && method in setOf("POST", "PUT", "PATCH", "DELETE")) {
                 connection.doOutput = true
                 OutputStreamWriter(connection.outputStream, "UTF-8").use { writer ->
                     writer.write(bodyJson)

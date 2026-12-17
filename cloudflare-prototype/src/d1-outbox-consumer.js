@@ -51,6 +51,8 @@ export class D1OutboxConsumer {
           await this.applyAppointmentReassigned(evt.payload);
         } else if (evt.opType === "APPOINTMENT_STATUS_UPDATED") {
           await this.applyAppointmentStatusUpdated(evt.payload);
+        } else if (evt.opType === "DOCTOR_UPDATED") {
+          await this.applyDoctorUpdated(evt.payload);
         } else {
           throw new Error(`UNKNOWN_OUTBOX_OP_TYPE:${evt.opType}`);
         }
@@ -294,27 +296,83 @@ export class D1OutboxConsumer {
     await this.insertAuditLog(payload.auditLog);
   }
 
+  async applyClinicPatch(clinicId, p) {
+    if (!p || !clinicId) return;
+    await this.d1
+      .prepare(
+        `UPDATE clinics SET
+          consultation_status = COALESCE(?, consultation_status),
+          active_operating_date = COALESCE(?, active_operating_date),
+          current_queue_number = COALESCE(?, current_queue_number),
+          current_appointment_id = COALESCE(?, current_appointment_id),
+          extended_hours_note = COALESCE(?, extended_hours_note),
+          doctor_location_status = COALESCE(?, doctor_location_status),
+          updated_at = COALESCE(?, updated_at)
+         WHERE id = ?`
+      )
+      .bind(
+        p.consultation_status ?? null,
+        p.active_operating_date ?? null,
+        p.current_queue_number ?? null,
+        p.current_appointment_id ?? null,
+        p.extended_hours_note ?? null,
+        p.doctor_location_status ?? null,
+        p.updated_at ?? null,
+        clinicId
+      )
+      .run();
+  }
+
+  async applyDoctorPatch(clinicId, p) {
+    if (!p || !clinicId || !p.doctor_id) return;
+    await this.d1
+      .prepare(
+        `UPDATE doctors SET
+          current_location_status = COALESCE(?, current_location_status),
+          consultation_status = COALESCE(?, consultation_status),
+          active_operating_date = COALESCE(?, active_operating_date),
+          current_queue_number = COALESCE(?, current_queue_number),
+          current_appointment_id = COALESCE(?, current_appointment_id),
+          extended_hours_note = COALESCE(?, extended_hours_note),
+          updated_at = COALESCE(?, updated_at)
+         WHERE clinic_id = ? AND doctor_id = ?`
+      )
+      .bind(
+        p.current_location_status ?? null,
+        p.consultation_status ?? null,
+        p.active_operating_date ?? null,
+        p.current_queue_number ?? null,
+        p.current_appointment_id ?? null,
+        p.extended_hours_note ?? null,
+        p.updated_at ?? null,
+        clinicId,
+        p.doctor_id
+      )
+      .run();
+  }
+
   async applyAppointmentStatusUpdated(payload) {
-    await this.upsertAppointment(payload.appointment);
+    if (payload.previousAppointment) {
+      await this.upsertAppointment(payload.previousAppointment);
+    }
+    if (payload.appointment) {
+      await this.upsertAppointment(payload.appointment);
+    }
     if (payload.doctorPatch) {
-      const p = payload.doctorPatch;
-      await this.d1
-        .prepare(
-          `UPDATE doctors SET
-            consultation_status = ?, active_operating_date = ?,
-            current_queue_number = ?, current_appointment_id = ?, updated_at = ?
-           WHERE clinic_id = ? AND doctor_id = ?`
-        )
-        .bind(
-          p.consultation_status,
-          p.active_operating_date,
-          p.current_queue_number,
-          p.current_appointment_id,
-          p.updated_at,
-          payload.clinicId,
-          p.doctor_id
-        )
-        .run();
+      await this.applyDoctorPatch(payload.clinicId, payload.doctorPatch);
+    }
+    if (payload.clinicPatch) {
+      await this.applyClinicPatch(payload.clinicId, payload.clinicPatch);
+    }
+    await this.insertAuditLog(payload.auditLog);
+  }
+
+  async applyDoctorUpdated(payload) {
+    if (payload.doctorPatch) {
+      await this.applyDoctorPatch(payload.clinicId, payload.doctorPatch);
+    }
+    if (payload.clinicPatch) {
+      await this.applyClinicPatch(payload.clinicId, payload.clinicPatch);
     }
     await this.insertAuditLog(payload.auditLog);
   }
@@ -324,9 +382,20 @@ export class D1OutboxConsumer {
  * Closes a clinic's daily register in D1 only after verifying the DO outbox is drained.
  */
 export async function closeDailyRegister(d1, queueRoom, { clinicId, operatingDate, actorUid, actorRole = "RECEPTIONIST" }) {
-  await queueRoom.flushOutboxBestEffort();
-  if (queueRoom.getPendingOutboxCount() > 0) {
-    throw new Error("OUTBOX_PENDING_FOR_DAILY_CLOSE");
+  if (typeof queueRoom.flushOutboxBestEffort === "function") {
+    await queueRoom.flushOutboxBestEffort();
+    if (queueRoom.getPendingOutboxCount() > 0) {
+      throw new Error("OUTBOX_PENDING_FOR_DAILY_CLOSE");
+    }
+  } else if (typeof queueRoom.fetch === "function") {
+    const flushRes = await queueRoom.fetch(new Request("https://internal/flush-outbox", { method: "POST" }));
+    if (!flushRes.ok) {
+      throw new Error("OUTBOX_PENDING_FOR_DAILY_CLOSE");
+    }
+    const flushData = await flushRes.json().catch(() => ({}));
+    if (Number(flushData?.result?.pending || 0) > 0) {
+      throw new Error("OUTBOX_PENDING_FOR_DAILY_CLOSE");
+    }
   }
 
   const runClose = async () => {

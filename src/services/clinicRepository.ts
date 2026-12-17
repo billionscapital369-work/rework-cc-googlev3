@@ -67,15 +67,36 @@ import {
 } from '../domain/licenseEvaluator';
 import { DEFAULT_KANNADA_ANNOUNCEMENT, playKannadaReadinessAlert } from '../utils/voiceAlert';
 import { CLINIC_API_URL, firebaseAuth, firestoreDb, googleProvider, isFirebaseConfigured } from './firebaseClient';
+import { isCloudflareBackendEnabled } from './backendConfig';
+import {
+  CloudflareClinicApi,
+  mapCfAppointment,
+  mapCfAuditLog,
+  mapCfAvailabilityPlan,
+  mapCfClinic,
+  mapCfDoctor,
+  mapCfDoctorAvailabilityPlan,
+  mapCfPatient,
+  mapCfReceptionist,
+  mapCfVoiceAlert,
+} from './cloudflareClinicApi';
 import { validateClinicBackupJson } from '../utils/pdfExporter';
+
+export const cloudflareApi = new CloudflareClinicApi();
+const cfRefreshListeners = new Set<() => void>();
+function triggerCloudflareRefresh() {
+  cfRefreshListeners.forEach((fn) => fn());
+}
 
 export type DemoPersona = 'ADMIN_OWNER' | 'DOCTOR_TWO' | 'RECEPTIONIST' | 'PATIENT';
 
 export interface AuthUserSession {
-  mode: 'firebase' | 'local';
+  mode: 'firebase' | 'cloudflare' | 'local';
   uid: string;
   email: string;
   displayName: string;
+  role?: string;
+  clinicId?: string | null;
   demoPersona?: DemoPersona;
 }
 
@@ -636,7 +657,85 @@ export async function signOutFirebase(): Promise<void> {
   }
 }
 
-export async function verifyLicensedSession(): Promise<LicenceVerificationOutcome> {
+export async function signInWithCloudflarePassword(email: string, password: string): Promise<AuthUserSession> {
+  const res = await cloudflareApi.login({ email: email.trim(), password });
+  return {
+    mode: 'cloudflare',
+    uid: res.user.uid,
+    email: res.user.email,
+    displayName: res.user.email,
+    role: res.user.role,
+    clinicId: res.user.clinicId ?? null,
+  };
+}
+
+export async function registerWithCloudflarePassword(email: string, password: string): Promise<AuthUserSession> {
+  await cloudflareApi.register({ email: email.trim(), password });
+  return signInWithCloudflarePassword(email, password);
+}
+
+export async function requestCloudflarePasswordReset(email: string): Promise<string | null> {
+  const res = await cloudflareApi.requestPasswordReset(email.trim());
+  return res.resetToken ?? null;
+}
+
+export async function resetCloudflarePassword(resetToken: string, newPassword: string): Promise<void> {
+  await cloudflareApi.resetPassword(resetToken.trim(), newPassword);
+}
+
+export async function claimCloudflareAccount(params: {
+  claimToken: string;
+  idToken: string;
+  newPassword: string;
+}): Promise<void> {
+  await cloudflareApi.claimAccount({
+    rawCompoundClaimToken: params.claimToken.trim(),
+    verifiedIdentityProofToken: params.idToken.trim(),
+    newPassword: params.newPassword,
+  });
+}
+
+export async function restoreCloudflareSession(): Promise<AuthUserSession | null> {
+  if (!isCloudflareBackendEnabled() || !cloudflareApi.getAccessToken()) {
+    return null;
+  }
+  try {
+    const me = await cloudflareApi.getCurrentUser();
+    if (!me?.user?.uid) return null;
+    return {
+      mode: 'cloudflare',
+      uid: me.user.uid,
+      email: me.user.email,
+      displayName: me.user.email,
+      role: me.user.role,
+      clinicId: me.user.clinicId ?? null,
+    };
+  } catch {
+    cloudflareApi.clearTokens();
+    return null;
+  }
+}
+
+export async function signOutCloudflare(): Promise<void> {
+  await cloudflareApi.logout();
+}
+
+export async function verifyLicensedSession(user?: AuthUserSession | null): Promise<LicenceVerificationOutcome> {
+  if (user?.mode === 'cloudflare' || (isCloudflareBackendEnabled() && user?.mode !== 'firebase' && user?.mode !== 'local')) {
+    try {
+      const { status, bodyText } = await cloudflareApi.getLicenceStatus();
+      return evaluateSessionHttpResponse(status, bodyText);
+    } catch (err) {
+      return {
+        kind: 'TEMPORARY_FAILURE',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach ClinicQueue licence service right now. Please retry.',
+      };
+    }
+  }
+
   if (!firebaseAuth?.currentUser) {
     return {
       kind: 'TEMPORARY_FAILURE',
@@ -887,6 +986,143 @@ export function subscribeToClinicState(
 
     emitLocal();
     return localStore.subscribe(emitLocal);
+  }
+
+  if (user.mode === 'cloudflare') {
+    let active = true;
+    let wsUnsub: (() => void) | null = null;
+    let subscribedClinicId = '';
+
+    const loadCloudflareState = async () => {
+      try {
+        const listRes = await cloudflareApi.listClinics();
+        if (!active) return;
+        const clinics = (listRes.clinics || [])
+          .map((row) => mapCfClinic(row))
+          .filter((c) => c.active)
+          .sort((a, b) => a.clinicName.localeCompare(b.clinicName));
+
+        const chosen = clinics.find((c) => c.id === selectedClinicId) ?? clinics[0] ?? null;
+        if (!chosen) {
+          const mineRes = await cloudflareApi.getMyAppointments().catch(() => ({ appointments: [] }));
+          if (!active) return;
+          onChange({
+            clinics,
+            doctors: [],
+            receptionists: [],
+            availabilityPlans: [],
+            doctorAvailabilityPlans: [],
+            myAppointments: (mineRes.appointments || []).map(mapCfAppointment),
+            staffAppointments: [],
+            auditLogs: [],
+            patientDirectory: [],
+            voiceAlertLogs: [],
+          });
+          return;
+        }
+
+        const state = await cloudflareApi.getClinicState(chosen.id);
+        if (!active) return;
+        const doctors = sortDoctorsWithDoctor1First(
+          (state.doctors || []).map((d) => mapCfDoctor(d, chosen.id)),
+        );
+        const receptionists = (state.receptionists || [])
+          .map((r) => mapCfReceptionist(r, chosen.id))
+          .sort((a, b) => a.name.localeCompare(b.name));
+
+        const baseClinic = mapCfClinic(state.clinic || chosen);
+        const enrichedClinic: Clinic = {
+          ...baseClinic,
+          doctorUids: Array.from(
+            new Set([
+              baseClinic.ownerUid,
+              ...doctors.filter((d) => d.active && d.uid).map((d) => d.uid),
+              ...(state.membership?.isDoctor ? [user.uid] : []),
+            ].filter(Boolean)),
+          ),
+          receptionistUids: Array.from(
+            new Set([
+              baseClinic.ownerUid,
+              ...receptionists.filter((r) => r.active && r.uid).map((r) => r.uid),
+              ...(state.membership?.isReceptionist ? [user.uid] : []),
+            ].filter(Boolean)),
+          ),
+          staffUids: Array.from(
+            new Set([
+              baseClinic.ownerUid,
+              ...doctors.filter((d) => d.active && d.uid).map((d) => d.uid),
+              ...receptionists.filter((r) => r.active && r.uid).map((r) => r.uid),
+              ...(state.membership?.isStaff ? [user.uid] : []),
+            ].filter(Boolean)),
+          ),
+        };
+        const updatedClinics = clinics.map((c) => (c.id === enrichedClinic.id ? enrichedClinic : c));
+
+        const receptionOrOwner = Boolean(state.membership?.isOwner || state.membership?.isReceptionist || isPlatformAdmin);
+        const doctorOnly = !receptionOrOwner && Boolean(state.membership?.isDoctor);
+        const allStaffAppts = (state.staffAppointments || []).map(mapCfAppointment);
+        const filteredStaffAppts = receptionOrOwner
+          ? allStaffAppts.sort((a, b) => a.operatingDate.localeCompare(b.operatingDate) || a.queueNumber - b.queueNumber)
+          : doctorOnly
+            ? allStaffAppts
+                .filter((a) => a.doctorUid === user.uid || a.doctorId === state.membership?.doctorId)
+                .sort((a, b) => a.operatingDate.localeCompare(b.operatingDate) || a.queueNumber - b.queueNumber)
+            : [];
+
+        onChange({
+          clinics: updatedClinics,
+          doctors: state.membership?.isStaff ? doctors : doctors.filter((d) => d.active && !d.isRemoved),
+          receptionists,
+          availabilityPlans: (state.clinicAvailability || [])
+            .map((p) => mapCfAvailabilityPlan(p, chosen.id))
+            .sort((a, b) => a.dateKey.localeCompare(b.dateKey)),
+          doctorAvailabilityPlans: (state.doctorAvailability || [])
+            .map((p) => mapCfDoctorAvailabilityPlan(p, chosen.id))
+            .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || a.doctorId.localeCompare(b.doctorId)),
+          myAppointments: (state.myAppointments || [])
+            .map(mapCfAppointment)
+            .sort((a, b) => b.operatingDate.localeCompare(a.operatingDate) || a.queueNumber - b.queueNumber),
+          staffAppointments: filteredStaffAppts,
+          auditLogs: (state.auditLogs || []).map((l) => mapCfAuditLog(l, chosen.id)),
+          patientDirectory: (state.patientDirectory || [])
+            .map((p) => mapCfPatient(p, chosen.id))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+          voiceAlertLogs: (state.voiceAlertLogs || []).map((v) => mapCfVoiceAlert(v, chosen.id)),
+        });
+
+        if (subscribedClinicId !== chosen.id) {
+          subscribedClinicId = chosen.id;
+          wsUnsub?.();
+          wsUnsub = cloudflareApi.subscribeQueue(
+            chosen.id,
+            '',
+            todayIstDateKey(),
+            () => {
+              if (active) void loadCloudflareState();
+            },
+            () => {
+              // WebSocket reconnects automatically inside CloudflareClinicApi
+            },
+          );
+        }
+      } catch (err) {
+        if (active) {
+          onError(err instanceof Error ? err.message : 'Failed to load Cloudflare clinic state.');
+        }
+      }
+    };
+
+    const onLocalRefresh = () => {
+      if (active) void loadCloudflareState();
+    };
+    cfRefreshListeners.add(onLocalRefresh);
+    void loadCloudflareState();
+
+    return () => {
+      active = false;
+      cfRefreshListeners.delete(onLocalRefresh);
+      wsUnsub?.();
+    };
   }
 
   if (!firestoreDb) {
@@ -1318,6 +1554,31 @@ export async function createClinic(user: AuthUserSession, input: CreateClinicInp
     return clinicId;
   }
 
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.createClinic({
+      clinicName: input.clinicName.trim(),
+      townOrCity: input.townOrCity.trim(),
+      doctorName: input.doctorName.trim(),
+      doctorSpecialization: input.doctorSpecialization.trim(),
+      upiId: input.upiId.trim(),
+      upiPayeeName: input.upiPayeeName.trim() || input.clinicName.trim(),
+      upiQrImageData: input.upiQrImageData,
+      logoImageData: input.logoImageData,
+      address: input.address.trim().slice(0, 240),
+      contactNumber: input.contactNumber.trim().slice(0, 24),
+      whatsappNumber: input.whatsappNumber.trim().slice(0, 24),
+      email: input.email.trim().slice(0, 120),
+      workingDays: finalDays,
+      workingHours: input.workingHours.trim() || '09:00 AM - 07:00 PM',
+      clinicInfo: input.clinicInfo.trim().slice(0, 600),
+      minAdvanceInr: input.minAdvanceInr,
+      dailyCapacity: input.dailyCapacity,
+      sundayClosed: input.sundayClosed,
+    });
+    triggerCloudflareRefresh();
+    return res.clinicId;
+  }
+
   if (!firestoreDb) throw new Error('Firestore unavailable.');
   const docRef = doc(collection(firestoreDb, 'clinics'));
   await setDoc(docRef, {
@@ -1427,6 +1688,31 @@ export async function updateClinicSettings(user: AuthUserSession, input: UpdateC
     return;
   }
 
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.updateClinic(input.clinicId, {
+      clinicName: input.clinicName.trim(),
+      townOrCity: input.townOrCity.trim(),
+      doctorName: input.doctorName.trim(),
+      doctorSpecialization: input.doctorSpecialization.trim(),
+      logoImageData: input.logoImageData,
+      address: input.address.trim().slice(0, 240),
+      contactNumber: input.contactNumber.trim().slice(0, 24),
+      whatsappNumber: input.whatsappNumber.trim().slice(0, 24),
+      email: input.email.trim().slice(0, 120),
+      workingDays: cleanDays,
+      workingHours: input.workingHours.trim().slice(0, 100),
+      clinicInfo: input.clinicInfo.trim().slice(0, 600),
+      upiId: input.upiId.trim(),
+      upiPayeeName: input.upiPayeeName.trim() || input.clinicName.trim(),
+      upiQrImageData: input.upiQrImageData,
+      minAdvanceInr: input.minAdvanceInr,
+      dailyCapacity: input.dailyCapacity,
+      sundayClosed: input.sundayClosed,
+    });
+    triggerCloudflareRefresh();
+    return;
+  }
+
   if (!firestoreDb) throw new Error('Firestore unavailable.');
   await updateDoc(doc(firestoreDb, 'clinics', input.clinicId), {
     clinicName: input.clinicName.trim(),
@@ -1513,6 +1799,27 @@ export async function saveDoctor(
     return savedId;
   }
 
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.saveDoctor(clinicId, {
+      doctorId: doctor.doctorId || doctor.id || undefined,
+      uid: doctor.uid.trim(),
+      email: doctor.email.trim().toLowerCase(),
+      name: doctor.name.trim(),
+      designation: doctor.designation.trim(),
+      specialization: doctor.specialization.trim(),
+      qualification: doctor.qualification.trim(),
+      contactNumber: doctor.contactNumber.trim(),
+      photoImageData: doctor.photoImageData,
+      description: doctor.description.trim(),
+      active: doctor.active,
+      workingDays: doctor.workingDays,
+      startTime: doctor.startTime,
+      endTime: doctor.endTime,
+    });
+    triggerCloudflareRefresh();
+    return String(res.doctor?.doctorId || res.doctor?.id || doctor.id || '');
+  }
+
   if (!firestoreDb) throw new Error('Firestore unavailable.');
   const clinicRef = doc(firestoreDb, 'clinics', clinicId);
   const doctorsCol = collection(clinicRef, 'doctors');
@@ -1588,6 +1895,11 @@ export async function setDoctorActive(
     });
     return;
   }
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.setDoctorActive(clinicId, doctorId, active);
+    triggerCloudflareRefresh();
+    return;
+  }
   if (!firestoreDb) throw new Error('Firestore unavailable.');
   await updateDoc(doc(firestoreDb, 'clinics', clinicId, 'doctors', doctorId), {
     active,
@@ -1638,6 +1950,12 @@ export async function removeDoctor(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.removeDoctor(clinicId, doctorId);
+    triggerCloudflareRefresh();
     return;
   }
 
@@ -1718,6 +2036,19 @@ export async function saveReceptionist(
     return savedId;
   }
 
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.saveReceptionist(clinicId, {
+      receptionistId: rec.receptionistId || rec.id || undefined,
+      uid: rec.uid.trim(),
+      name: rec.name.trim(),
+      email: rec.email.trim().toLowerCase(),
+      contactNumber: rec.contactNumber.trim(),
+      active: rec.active,
+    });
+    triggerCloudflareRefresh();
+    return String(res.receptionist?.receptionist_id || res.receptionist?.receptionistId || rec.id || '');
+  }
+
   if (!firestoreDb) throw new Error('Firestore unavailable.');
   const clinicRef = doc(firestoreDb, 'clinics', clinicId);
   const col = collection(clinicRef, 'receptionists');
@@ -1765,6 +2096,11 @@ export async function setReceptionistActive(
       const idx = draft.receptionists.findIndex((r) => r.clinicId === clinicId && r.id === receptionistId);
       if (idx >= 0) draft.receptionists[idx].active = active;
     });
+    return;
+  }
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.setReceptionistActive(clinicId, receptionistId, active);
+    triggerCloudflareRefresh();
     return;
   }
   if (!firestoreDb) throw new Error('Firestore unavailable.');
@@ -1885,6 +2221,45 @@ export async function bookOnlineAppointment(
       outcome = { appointment: appt, reusedExisting: false };
     });
     return outcome!;
+  }
+
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.bookOnline({
+      clinicId: clinic.id,
+      doctorId: doctor.doctorId || doctor.id,
+      operatingDate,
+      patientName: patientName.trim(),
+      mobileNumber: normalizedMobile,
+      villageOrTown: villageOrTown.trim(),
+      mobileOwnership,
+      requestId: crypto.randomUUID(),
+    });
+    const b = res.booking;
+    const appointmentId = String(b.appointmentId ?? '');
+    if (upiAlreadyOpened && appointmentId) {
+      await cloudflareApi.markUpiInitiated(clinic.id, appointmentId).catch(() => {});
+    }
+    triggerCloudflareRefresh();
+    return {
+      reusedExisting: Boolean(b.reused),
+      appointment: mapCfAppointment({
+        ...b,
+        id: appointmentId,
+        clinicId: clinic.id,
+        bookedByUid: user.uid,
+        staffUids: clinic.staffUids,
+        operatingDate,
+        doctorId: doctor.doctorId || doctor.id,
+        doctorUid: doctor.uid,
+        patientName: patientName.trim(),
+        mobileNumber: normalizedMobile,
+        villageOrTown: villageOrTown.trim(),
+        mobileOwnership,
+        paymentStatus: upiAlreadyOpened ? PaymentStatus.INITIATED : b.paymentStatus || PaymentStatus.PENDING,
+        paymentMethod: upiAlreadyOpened ? PaymentMethod.UPI : b.paymentMethod || PaymentMethod.NONE,
+        advanceAmountInr: clinic.minAdvanceInr,
+      }),
+    };
   }
 
   if (!firebaseAuth?.currentUser) throw new Error('Sign in before booking.');
@@ -2091,6 +2466,37 @@ export async function registerWalkInAppointment(
     return outcome!;
   }
 
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.bookWalkIn({
+      clinicId: params.clinic.id,
+      doctorId: params.doctorId,
+      operatingDate: params.operatingDate,
+      patientName: params.patientName.trim(),
+      mobileNumber: normalizedMobile,
+      villageOrTown: params.villageOrTown.trim(),
+      mobileOwnership: params.mobileOwnership,
+      paymentVerifiedNow: params.paymentVerifiedNow,
+      paymentMethod: params.paymentVerifiedNow ? params.paymentMethod : PaymentMethod.NONE,
+      paidAmountInr: params.paymentVerifiedNow ? params.paidAmountInr : 0,
+      overrideType: params.overrideType,
+      overrideReason: params.overrideReason.trim(),
+      requestId: crypto.randomUUID(),
+    });
+    triggerCloudflareRefresh();
+    return {
+      reusedExisting: Boolean(res.booking?.reused),
+      appointment: mapCfAppointment({
+        ...res.booking,
+        id: res.booking?.appointmentId,
+        clinicId: params.clinic.id,
+        patientName: params.patientName.trim(),
+        mobileNumber: normalizedMobile,
+        villageOrTown: params.villageOrTown.trim(),
+        mobileOwnership: params.mobileOwnership,
+      }),
+    };
+  }
+
   if (!firebaseAuth?.currentUser) throw new Error('Sign in before registering a walk-in.');
   const token = await firebaseAuth.currentUser.getIdToken(false);
   const res = await fetch(`${CLINIC_API_URL}/v1/bookings/walk-in`, {
@@ -2182,6 +2588,19 @@ export async function reassignAppointment(
     return label;
   }
 
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.reassignAppointment({
+      clinicId,
+      appointmentId,
+      doctorId,
+      operatingDate,
+      reason: reason.trim(),
+      requestId: crypto.randomUUID(),
+    });
+    triggerCloudflareRefresh();
+    return res.reassignment?.queueLabel || `Reassigned to ${res.reassignment?.doctorName || 'doctor'}`;
+  }
+
   if (!firebaseAuth?.currentUser) throw new Error('Sign in before reassigning an appointment.');
   const token = await firebaseAuth.currentUser.getIdToken(false);
   const res = await fetch(`${CLINIC_API_URL}/v1/appointments/reassign`, {
@@ -2221,6 +2640,11 @@ export async function markUpiPaymentInitiated(
     });
     return;
   }
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.markUpiInitiated(clinicId, appointmentId);
+    triggerCloudflareRefresh();
+    return;
+  }
   if (!firestoreDb) return;
   await updateDoc(doc(firestoreDb, 'clinics', clinicId, 'appointments', appointmentId), {
     paymentStatus: PaymentStatus.INITIATED,
@@ -2239,6 +2663,11 @@ export async function cancelOwnAppointment(
       const appt = draft.appointments.find((a) => a.clinicId === clinicId && a.id === appointmentId);
       if (appt) appt.queueStatus = QueueStatus.CANCELLED;
     });
+    return;
+  }
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.cancelAppointment(clinicId, appointmentId);
+    triggerCloudflareRefresh();
     return;
   }
   if (!firestoreDb) return;
@@ -2300,6 +2729,21 @@ export async function verifyArrivalAndPayment(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.verifyPayment({
+      clinicId: clinic.id,
+      appointmentId: appointment.id,
+      arrived: markArrived,
+      paymentStatus,
+      paymentMethod,
+      paidAmountInr: cleanPaid,
+      refundedAmountInr: cleanRefund,
+      paymentReference: cleanRef,
+    });
+    triggerCloudflareRefresh();
     return;
   }
 
@@ -2374,6 +2818,15 @@ export async function recordDailyRegisterClosure(
     return;
   }
 
+  if (user.mode === 'cloudflare') {
+    const res = await cloudflareApi.closeDailyRegister(clinic.id, operatingDate);
+    if (res.alreadyClosed) {
+      throw new Error(`The Daily Register for ${operatingDate} has already been closed.`);
+    }
+    triggerCloudflareRefresh();
+    return;
+  }
+
   if (!firestoreDb) return;
   const closureRef = doc(firestoreDb, 'clinics', clinic.id, 'auditLogs', `daily-close-${operatingDate}`);
   const snap = await getDoc(closureRef);
@@ -2438,6 +2891,17 @@ export async function startConsultationForPatient(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.startConsultation({
+      clinicId: clinic.id,
+      appointmentId: appointment.id,
+      previousAppointmentId: previousInChamber?.id || '',
+      doctorId: doctor?.doctorId || doctor?.id || appointment.doctorId || '',
+    });
+    triggerCloudflareRefresh();
     return;
   }
 
@@ -2526,6 +2990,16 @@ export async function completeCurrentConsultation(
     return;
   }
 
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.completeConsultation({
+      clinicId: clinic.id,
+      appointmentId: appointment.id,
+      doctorId: doctor?.doctorId || doctor?.id || appointment.doctorId || '',
+    });
+    triggerCloudflareRefresh();
+    return;
+  }
+
   if (!firestoreDb) return;
   const clinicRef = doc(firestoreDb, 'clinics', clinic.id);
   const batch = writeBatch(firestoreDb);
@@ -2611,6 +3085,18 @@ export async function updateConsultationSessionState(
     return;
   }
 
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.updateSessionState({
+      clinicId: clinic.id,
+      doctorId: doctor?.doctorId || doctor?.id || '',
+      consultationStatus: newStatus,
+      operatingDate,
+      extendedHoursNote: extendedNote,
+    });
+    triggerCloudflareRefresh();
+    return;
+  }
+
   if (!firestoreDb) return;
   const clinicRef = doc(firestoreDb, 'clinics', clinic.id);
   const batch = writeBatch(firestoreDb);
@@ -2665,6 +3151,16 @@ export async function markPatientAbsent(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.markAbsent({
+      clinicId: clinic.id,
+      appointmentId: appointment.id,
+      doctorId: doctor?.doctorId || doctor?.id || appointment.doctorId || '',
+    });
+    triggerCloudflareRefresh();
     return;
   }
 
@@ -2724,6 +3220,15 @@ export async function markAbsentPatientReturned(
     return;
   }
 
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.markAbsentReturned({
+      clinicId: clinic.id,
+      appointmentId: appointment.id,
+    });
+    triggerCloudflareRefresh();
+    return;
+  }
+
   if (!firestoreDb) return;
   const clinicRef = doc(firestoreDb, 'clinics', clinic.id);
   const batch = writeBatch(firestoreDb);
@@ -2768,6 +3273,16 @@ export async function toggleEmergencyPriority(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.toggleEmergency({
+      clinicId: clinic.id,
+      appointmentId: appointment.id,
+      emergencyPriority: nextFlag,
+    });
+    triggerCloudflareRefresh();
     return;
   }
 
@@ -2819,6 +3334,13 @@ export async function updateDoctorCurrentLocation(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+
+  if (user.mode === 'cloudflare') {
+    const docId = doctor?.doctorId || doctor?.id || 'DR001';
+    await cloudflareApi.updateDoctorLocation(clinic.id, docId, locationStatus);
+    triggerCloudflareRefresh();
     return;
   }
 
@@ -2894,6 +3416,18 @@ export async function saveDoctorAvailabilityPlanRange(
     return dates.length;
   }
 
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.saveDoctorAvailability(clinic.id, doctor.doctorId || doctor.id, {
+      dates,
+      status,
+      returnDate: cleanReturn,
+      note: cleanNote,
+      planGroupId: groupId,
+    });
+    triggerCloudflareRefresh();
+    return dates.length;
+  }
+
   if (!firestoreDb) return 0;
   const clinicRef = doc(firestoreDb, 'clinics', clinic.id);
   const batch = writeBatch(firestoreDb);
@@ -2935,6 +3469,12 @@ export async function resetDoctorAvailabilityPlan(
         (p) => !(p.clinicId === clinic.id && removeIds.has(p.id)),
       );
     });
+    return validKeys.length;
+  }
+
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.resetDoctorAvailability(clinic.id, doctor.doctorId || doctor.id, validKeys);
+    triggerCloudflareRefresh();
     return validKeys.length;
   }
 
@@ -2997,6 +3537,28 @@ export async function sendNextQueueVoiceAlerts(
     return records;
   }
 
+  if (user.mode === 'cloudflare') {
+    const records: VoiceAlertLogRecord[] = nextTwo.map((appt, idx) => ({
+      id: `val_${Date.now()}_${idx}`,
+      clinicId: clinic.id,
+      appointmentId: appt.id,
+      doctorId: doctor?.doctorId || doctor?.id || appt.doctorId,
+      patientName: appt.patientName,
+      mobileNumber: appt.mobileNumber,
+      queueNumber: appt.queueNumber,
+      queueLabel: appt.queueLabel,
+      queuePosition: idx + 1,
+      announcementText: DEFAULT_KANNADA_ANNOUNCEMENT,
+      deliveryStatus: 'DISPATCHED',
+      audioPlayedLocally: true,
+      fcmDispatched: false,
+      timestamp: `${todayIstDateKey()} IST`,
+    }));
+    await cloudflareApi.dispatchVoiceAlerts(clinic.id, records);
+    triggerCloudflareRefresh();
+    return records;
+  }
+
   return [];
 }
 
@@ -3033,6 +3595,9 @@ export async function sendManualPatientVoiceAlert(
         a.lastVoiceAlertAtMillis = Date.now();
       }
     });
+  } else if (user.mode === 'cloudflare') {
+    await cloudflareApi.dispatchVoiceAlerts(clinic.id, [record]);
+    triggerCloudflareRefresh();
   } else if (firestoreDb) {
     await setDoc(doc(collection(firestoreDb, 'clinics', clinic.id, 'voiceAlertLogs')), {
       ...record,
@@ -3066,6 +3631,11 @@ export async function updateClinicOutreachSettings(
     });
     return;
   }
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.updateClinic(clinicId, { ...patch, outreachOnly: true });
+    triggerCloudflareRefresh();
+    return;
+  }
   if (!firestoreDb) return;
   await updateDoc(doc(firestoreDb, 'clinics', clinicId), {
     ...patch,
@@ -3096,6 +3666,17 @@ export async function sendCampaign(
         createdAtMillis: Date.now(),
       });
     });
+    return;
+  }
+  if (user.mode === 'cloudflare') {
+    await cloudflareApi.sendCampaign(clinicId, {
+      campaignType: type,
+      title,
+      messageText: message,
+      targetVillage,
+      recipientCount,
+    });
+    triggerCloudflareRefresh();
     return;
   }
   if (!firestoreDb) return;
@@ -3163,6 +3744,32 @@ export async function restoreClinicDirectoryFromJson(
       });
     });
     return restored;
+  }
+
+  if (user.mode === 'cloudflare') {
+    const cleaned = list
+      .slice(0, 400)
+      .map((item) => {
+        const mobile = normalizeMobile(item.mobileNumber ?? '');
+        const name = (item.name ?? '').trim();
+        if (!mobile || !name) return null;
+        return {
+          id: `pat_${mobile}`,
+          patientId: item.patientId || `PAT-${mobile.slice(-4)}`,
+          name: name.slice(0, 80),
+          mobileNumber: mobile,
+          village: (item.village || 'General').slice(0, 80),
+          registrationDate: item.registrationDate || '',
+          lastVisitDate: item.lastVisitDate || '',
+          whatsappConsent: item.whatsappConsent !== false,
+          whatsappConsentDate: item.whatsappConsentDate || '',
+          recordStatus: 'ACTIVE',
+        };
+      })
+      .filter(Boolean);
+    const res = await cloudflareApi.restorePatients(clinic.id, cleaned);
+    triggerCloudflareRefresh();
+    return res.restored;
   }
 
   if (!firestoreDb) return 0;

@@ -3,7 +3,7 @@ package com.example.viewmodel
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.ClinicRepository
+import com.example.data.ClinicDataSource
 import com.example.domain.AppLanguage
 import com.example.domain.AppRole
 import com.example.domain.Appointment
@@ -56,7 +56,7 @@ data class FeedbackBanner(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ClinicViewModel(
-    private val repository: ClinicRepository,
+    private val repository: ClinicDataSource,
     val currentUserId: String,
     val currentUserEmail: String,
     private val isOnlineFlow: Flow<Boolean> = flowOf(true),

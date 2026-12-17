@@ -54,7 +54,7 @@ private const val FUNCTIONS_REGION = "asia-south1"
 class ClinicRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
-) {
+) : ClinicDataSource {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -65,7 +65,7 @@ class ClinicRepository(
         auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
 
-    suspend fun isPlatformAdmin(uid: String, email: String): Boolean {
+    override suspend fun isPlatformAdmin(uid: String, email: String): Boolean {
         if (email.trim().equals("ezygames1234@gmail.com", ignoreCase = true)) return true
         return runCatching {
             db.collection("admins").document(uid).get().await().exists()
@@ -74,7 +74,7 @@ class ClinicRepository(
 
     // --- REALTIME OBSERVATION STREAMS ---
 
-    fun observeActiveClinicsWithMetadata(): Flow<SnapshotData<List<Clinic>>> = flow {
+    override fun observeActiveClinicsWithMetadata(): Flow<SnapshotData<List<Clinic>>> = flow {
         val uid = requireUserId()
         val path = "clinics"
         emitAll(
@@ -96,7 +96,7 @@ class ClinicRepository(
         )
     }
 
-    fun observeVoiceAlertLogs(clinicId: String): Flow<List<VoiceAlertLogRecord>> = flow {
+    override fun observeVoiceAlertLogs(clinicId: String): Flow<List<VoiceAlertLogRecord>> = flow {
         val uid = requireUserId()
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
         val path = "clinics/$clinicId/voiceAlertLogs"
@@ -114,7 +114,7 @@ class ClinicRepository(
         )
     }
 
-    fun observePatientDirectory(clinicId: String): Flow<List<PatientProfileRecord>> = flow {
+    override fun observePatientDirectory(clinicId: String): Flow<List<PatientProfileRecord>> = flow {
         val uid = requireUserId()
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
         val path = "clinics/$clinicId/patientDirectory"
@@ -132,10 +132,10 @@ class ClinicRepository(
         )
     }
 
-    fun observeActiveClinics(): Flow<List<Clinic>> =
+    override fun observeActiveClinics(): Flow<List<Clinic>> =
         observeActiveClinicsWithMetadata().map { it.items }
 
-    fun observeAvailability(clinicId: String): Flow<List<AvailabilityPlan>> = flow {
+    override fun observeAvailability(clinicId: String): Flow<List<AvailabilityPlan>> = flow {
         val uid = requireUserId()
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
         val path = "clinics/$clinicId/availability"
@@ -154,7 +154,7 @@ class ClinicRepository(
         )
     }
 
-    fun observeDoctorAvailability(clinicId: String): Flow<List<DoctorAvailabilityPlan>> = flow {
+    override fun observeDoctorAvailability(clinicId: String): Flow<List<DoctorAvailabilityPlan>> = flow {
         val uid = requireUserId()
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
         val path = "clinics/$clinicId/doctorAvailability"
@@ -173,7 +173,7 @@ class ClinicRepository(
         )
     }
 
-    fun observeMyAppointments(clinicId: String, userId: String): Flow<List<Appointment>> = flow {
+    override fun observeMyAppointments(clinicId: String, userId: String): Flow<List<Appointment>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch" }
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
@@ -197,7 +197,7 @@ class ClinicRepository(
      * Full clinic appointment stream for Clinic Owner, Receptionists, and Platform Admin.
      * Queries by clinicId so newly added receptionists can still see historical clinic records.
      */
-    fun observeClinicAppointmentsForStaff(clinicId: String, staffUid: String): Flow<List<Appointment>> = flow {
+    override fun observeClinicAppointmentsForStaff(clinicId: String, staffUid: String): Flow<List<Appointment>> = flow {
         val uid = requireUserId()
         check(uid == staffUid) { "Signed-in staff mismatch" }
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
@@ -222,7 +222,7 @@ class ClinicRepository(
      * Enforces `.whereEqualTo("doctorUid", doctorUid)` so Doctor A never sees Doctor B's patients
      * and matches Firestore list security rules.
      */
-    fun observeClinicAppointmentsForDoctor(clinicId: String, doctorUid: String): Flow<List<Appointment>> = flow {
+    override fun observeClinicAppointmentsForDoctor(clinicId: String, doctorUid: String): Flow<List<Appointment>> = flow {
         val uid = requireUserId()
         check(uid == doctorUid) { "Signed-in doctor mismatch" }
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
@@ -244,7 +244,7 @@ class ClinicRepository(
 
     // Patient doctor discovery uses the existing authenticated/licensed API.
     // Staff retain the full Firestore directory (including inactive profiles) for administration.
-    fun observeDoctors(clinicId: String, staffAccess: Boolean): Flow<List<DoctorProfile>> = flow {
+    override fun observeDoctors(clinicId: String, staffAccess: Boolean): Flow<List<DoctorProfile>> = flow {
         val uid = requireUserId()
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
         if (staffAccess) {
@@ -269,7 +269,7 @@ class ClinicRepository(
         }
     }
 
-    fun observeReceptionists(clinicId: String): Flow<List<ReceptionistProfile>> = flow {
+    override fun observeReceptionists(clinicId: String): Flow<List<ReceptionistProfile>> = flow {
         val uid = requireUserId()
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
         val path = "clinics/$clinicId/receptionists"
@@ -349,7 +349,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun saveDoctor(clinicId: String, doctor: DoctorProfile): Result<String> {
+    override suspend fun saveDoctor(clinicId: String, doctor: DoctorProfile): Result<String> {
         val path = "clinics/$clinicId/doctors/${doctor.id.ifBlank { "new" }}"
         return try {
             val uid = requireUserId()
@@ -449,7 +449,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun setDoctorActive(clinicId: String, doctorId: String, active: Boolean): Result<Unit> {
+    override suspend fun setDoctorActive(clinicId: String, doctorId: String, active: Boolean): Result<Unit> {
         val path = "clinics/$clinicId/doctors/$doctorId"
         return try {
             requireUserId()
@@ -470,7 +470,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun removeDoctor(clinicId: String, doctorId: String): Result<Unit> {
+    override suspend fun removeDoctor(clinicId: String, doctorId: String): Result<Unit> {
         val path = "clinics/$clinicId/doctors/$doctorId"
         return try {
             val uid = requireUserId()
@@ -549,7 +549,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun saveReceptionist(clinicId: String, receptionist: ReceptionistProfile): Result<String> {
+    override suspend fun saveReceptionist(clinicId: String, receptionist: ReceptionistProfile): Result<String> {
         val path = "clinics/$clinicId/receptionists/${receptionist.id.ifBlank { "new" }}"
         return try {
             requireUserId()
@@ -596,7 +596,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun setReceptionistActive(clinicId: String, receptionistId: String, active: Boolean): Result<Unit> {
+    override suspend fun setReceptionistActive(clinicId: String, receptionistId: String, active: Boolean): Result<Unit> {
         val path = "clinics/$clinicId/receptionists/$receptionistId"
         return try {
             requireUserId()
@@ -660,7 +660,7 @@ class ClinicRepository(
         ).await()
     }
 
-    fun observeAuditLogs(clinicId: String, staffUid: String): Flow<List<AuditLog>> = flow {
+    override fun observeAuditLogs(clinicId: String, staffUid: String): Flow<List<AuditLog>> = flow {
         val uid = requireUserId()
         check(uid == staffUid) { "Signed-in staff mismatch" }
         require(clinicId.isNotBlank()) { "Clinic ID must not be blank" }
@@ -682,7 +682,7 @@ class ClinicRepository(
 
     // --- CLINIC REGISTRATION & ADMIN CONFIGURATION ---
 
-    suspend fun createClinic(
+    override suspend fun createClinic(
         clinicName: String,
         townOrCity: String,
         doctorName: String,
@@ -797,7 +797,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun updateClinicSettings(
+    override suspend fun updateClinicSettings(
         clinicId: String,
         clinicName: String,
         townOrCity: String,
@@ -884,7 +884,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun updateClinicThemeSettings(
+    override suspend fun updateClinicThemeSettings(
         clinicId: String,
         themeId: String,
     ): Result<Unit> {
@@ -908,7 +908,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun updateClinicDriveSettings(
+    override suspend fun updateClinicDriveSettings(
         clinicId: String,
         connected: Boolean,
         email: String,
@@ -936,7 +936,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun updateWhatsAppSettings(
+    override suspend fun updateWhatsAppSettings(
         clinicId: String,
         enabled: Boolean,
         apiKey: String,
@@ -958,7 +958,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun updateVoiceAlertsSettings(
+    override suspend fun updateVoiceAlertsSettings(
         clinicId: String,
         enabled: Boolean,
     ): Result<Unit> {
@@ -978,7 +978,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun sendCampaign(
+    override suspend fun sendCampaign(
         clinicId: String,
         type: String,
         title: String,
@@ -1005,7 +1005,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun upsertPatientFcmToken(
+    override suspend fun upsertPatientFcmToken(
         clinicId: String,
         fcmToken: String,
         notificationsPermitted: Boolean,
@@ -1036,7 +1036,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun notifyNextPatientsInQueue(
+    override suspend fun notifyNextPatientsInQueue(
         clinic: Clinic,
         doctor: DoctorProfile?,
         currentApptId: String,
@@ -1106,7 +1106,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun sendManualPatientVoiceAlert(
+    override suspend fun sendManualPatientVoiceAlert(
         clinic: Clinic,
         appointment: Appointment,
         doctor: DoctorProfile?,
@@ -1160,7 +1160,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun performDriveBackup(
+    override suspend fun performDriveBackup(
         clinic: Clinic,
         appointments: List<Appointment>,
         patientRecords: List<PatientProfileRecord>,
@@ -1258,7 +1258,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun listClinicDriveBackups(
+    override suspend fun listClinicDriveBackups(
         clinic: Clinic,
         accessToken: String,
     ): Result<List<com.example.util.DriveBackupFileItem>> {
@@ -1277,7 +1277,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun downloadAndValidateDriveBackup(
+    override suspend fun downloadAndValidateDriveBackup(
         clinic: Clinic,
         fileId: String,
         accessToken: String,
@@ -1301,7 +1301,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun restoreClinicBackupFromValidation(
+    override suspend fun restoreClinicBackupFromValidation(
         clinic: Clinic,
         validation: com.example.util.DriveRestoreValidation,
     ): Result<Int> {
@@ -1383,7 +1383,7 @@ class ClinicRepository(
 
     // --- BOOKING & QUEUE ACTIONS ---
 
-    suspend fun bookOnlineAppointment(
+    override suspend fun bookOnlineAppointment(
         clinic: Clinic,
         doctor: DoctorProfile,
         operatingDate: String,
@@ -1487,7 +1487,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun registerWalkInAppointment(
+    override suspend fun registerWalkInAppointment(
         clinicId: String,
         operatingDate: String,
         patientName: String,
@@ -1607,7 +1607,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun reassignAppointment(
+    override suspend fun reassignAppointment(
         clinicId: String,
         appointmentId: String,
         doctorId: String,
@@ -1681,7 +1681,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun markUpiPaymentInitiated(clinicId: String, appointmentId: String): Result<Unit> {
+    override suspend fun markUpiPaymentInitiated(clinicId: String, appointmentId: String): Result<Unit> {
         val path = "clinics/$clinicId/appointments/$appointmentId"
         return try {
             requireUserId()
@@ -1701,7 +1701,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun cancelOwnAppointment(clinicId: String, appointmentId: String): Result<Unit> {
+    override suspend fun cancelOwnAppointment(clinicId: String, appointmentId: String): Result<Unit> {
         val path = "clinics/$clinicId/appointments/$appointmentId"
         return try {
             requireUserId()
@@ -1723,7 +1723,7 @@ class ClinicRepository(
 
     // --- IMMUTABLE DAILY REGISTER CLOSURE (AUDIT-TRAIL ONLY) ---
 
-    suspend fun recordDailyRegisterClosure(
+    override suspend fun recordDailyRegisterClosure(
         clinic: Clinic,
         operatingDate: String,
         appointments: List<Appointment>,
@@ -1775,7 +1775,7 @@ class ClinicRepository(
 
     // --- RECEPTIONIST ONLINE VERIFICATION & PAYMENT / REFUND RECORDING ---
 
-    suspend fun verifyArrivalAndPayment(
+    override suspend fun verifyArrivalAndPayment(
         clinic: Clinic,
         appointment: Appointment,
         markArrived: Boolean,
@@ -1846,7 +1846,7 @@ class ClinicRepository(
 
     // --- DOCTOR LIVE CONSULTATION LIFECYCLE (PER-DOCTOR CHAMBER SYNC) ---
 
-    suspend fun startConsultationForPatient(
+    override suspend fun startConsultationForPatient(
         clinic: Clinic,
         appointment: Appointment,
         previousInChamber: Appointment?,
@@ -1932,7 +1932,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun completeCurrentConsultation(
+    override suspend fun completeCurrentConsultation(
         clinic: Clinic,
         appointment: Appointment,
         doctor: DoctorProfile? = null,
@@ -1996,7 +1996,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun updateConsultationSessionState(
+    override suspend fun updateConsultationSessionState(
         clinic: Clinic,
         newStatus: ConsultationStatus,
         operatingDate: String,
@@ -2058,7 +2058,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun markPatientAbsent(
+    override suspend fun markPatientAbsent(
         clinic: Clinic,
         appointment: Appointment,
         actorRole: String,
@@ -2122,7 +2122,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun markAbsentPatientReturned(clinic: Clinic, appointment: Appointment, actorRole: String): Result<Unit> {
+    override suspend fun markAbsentPatientReturned(clinic: Clinic, appointment: Appointment, actorRole: String): Result<Unit> {
         val path = "clinics/${clinic.id}/appointments/${appointment.id}"
         return try {
             val uid = requireUserId()
@@ -2161,7 +2161,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun toggleEmergencyPriority(clinic: Clinic, appointment: Appointment): Result<Unit> {
+    override suspend fun toggleEmergencyPriority(clinic: Clinic, appointment: Appointment): Result<Unit> {
         val path = "clinics/${clinic.id}/appointments/${appointment.id}"
         return try {
             val uid = requireUserId()
@@ -2201,7 +2201,7 @@ class ClinicRepository(
 
     // --- DOCTOR LOCATION & PER-DOCTOR FUTURE AVAILABILITY MANAGEMENT ---
 
-    suspend fun updateDoctorCurrentLocation(
+    override suspend fun updateDoctorCurrentLocation(
         clinic: Clinic,
         locationStatus: DoctorLocationStatus,
         doctor: DoctorProfile? = null,
@@ -2257,7 +2257,7 @@ class ClinicRepository(
      * Saves future/date-specific availability entries for a specific doctor in `doctorAvailability/{doctorId}__{dateKey}`.
      * Does NOT overwrite today's `currentLocationStatus`.
      */
-    suspend fun saveDoctorAvailabilityPlanRange(
+    override suspend fun saveDoctorAvailabilityPlanRange(
         clinic: Clinic,
         doctor: DoctorProfile,
         startDateKey: String,
@@ -2349,7 +2349,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun resetDoctorAvailabilityPlan(
+    override suspend fun resetDoctorAvailabilityPlan(
         clinic: Clinic,
         doctor: DoctorProfile,
         dateKeys: List<String>,
@@ -2390,7 +2390,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun saveAvailabilityPlanRange(
+    override suspend fun saveAvailabilityPlanRange(
         clinic: Clinic,
         startDateKey: String,
         endDateKey: String,
@@ -2477,7 +2477,7 @@ class ClinicRepository(
         }
     }
 
-    suspend fun resetAvailabilityPlan(
+    override suspend fun resetAvailabilityPlan(
         clinic: Clinic,
         dateKeys: List<String>,
     ): Result<Int> {

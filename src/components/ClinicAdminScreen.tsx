@@ -32,6 +32,7 @@ import {
 } from '../domain/queueRules';
 import { LocalizedStrings } from '../localization/strings';
 import { CreateClinicInput, UpdateClinicInput } from '../services/clinicRepository';
+import { isCloudflareBackendEnabled } from '../services/backendConfig';
 import { FIRESTORE_DB_ID, FIREBASE_PROJECT_ID, isFirebaseConfigured } from '../services/firebaseClient';
 import { encodeImageFileToDataUrl } from '../utils/imageHelper';
 import {
@@ -1060,9 +1061,22 @@ const AdminDiagnosticsCard: React.FC<{
       </button>
     </div>
     <div className="rounded-xl bg-white border border-[#D2E0E6] p-3 text-xs font-mono-tabular text-[#526A78] space-y-0.5">
-      <p>Runtime: ClinicQueue Web SPA • {isLocalMode ? 'Local Clinic Workspace' : 'Firebase Live Sync'}</p>
-      <p>Firebase Project: {isFirebaseConfigured ? FIREBASE_PROJECT_ID : 'Local Sandbox Mode'}</p>
-      <p>Firestore DB: {FIRESTORE_DB_ID}</p>
+      <p>
+        Runtime: ClinicQueue Web SPA •{' '}
+        {isLocalMode
+          ? 'Local Clinic Workspace'
+          : isCloudflareBackendEnabled()
+            ? 'Cloudflare Workers + D1 + Durable Objects'
+            : 'Firebase Live Sync'}
+      </p>
+      {isCloudflareBackendEnabled() && !isLocalMode ? (
+        <p>Backend Mode: Cloudflare Free (Master Licence Gated)</p>
+      ) : (
+        <>
+          <p>Firebase Project: {isFirebaseConfigured ? FIREBASE_PROJECT_ID : 'Local Sandbox Mode'}</p>
+          <p>Firestore DB: {FIRESTORE_DB_ID}</p>
+        </>
+      )}
     </div>
   </div>
 );
