@@ -53,32 +53,67 @@ jobs:
             exit 1
           fi
 
-      - name: Create temporary debug signing key
+      - name: Restore persistent CI debug signing key
+        id: restore-ci-debug-key
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing ANDROID_DEBUG_KEYSTORE_BASE64 secret. Create a dedicated persistent debug keystore (never reuse the licensed production release keystore), base64-encode it into ANDROID_DEBUG_KEYSTORE_BASE64, and register its SHA-1 in Firebase Console."
+            exit 1
+          fi
+          if [ -z "$DEBUG_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Missing ANDROID_DEBUG_KEYSTORE_PASSWORD secret."
+            exit 1
+          fi
+          if [ -z "$DEBUG_KEY_ALIAS" ]; then
+            echo "::error::Missing ANDROID_DEBUG_KEY_ALIAS secret."
+            exit 1
+          fi
+          if [ -z "$DEBUG_KEY_PASSWORD" ]; then
+            echo "::error::Missing ANDROID_DEBUG_KEY_PASSWORD secret."
+            exit 1
+          fi
+          KEYSTORE_FILE="$GITHUB_WORKSPACE/debug.keystore"
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE" || { echo "::error::Decoded ANDROID_DEBUG_KEYSTORE_BASE64 produced an empty keystore file."; exit 1; }
+          KEYTOOL_OUT="$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$DEBUG_KEYSTORE_PASSWORD" -alias "$DEBUG_KEY_ALIAS")" || {
+            echo "::error::Failed to open persistent debug keystore with ANDROID_DEBUG_KEYSTORE_PASSWORD and ANDROID_DEBUG_KEY_ALIAS."
+            exit 1
+          }
+          KEY_SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | awk -F': ' '/SHA1:/{print $2; exit}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          test -n "$KEY_SHA1" || { echo "::error::Could not read persistent CI debug keystore SHA-1."; exit 1; }
+          echo "sha1=$KEY_SHA1" >> "$GITHUB_OUTPUT"
 
       - name: Make Gradle executable
         run: chmod +x ./gradlew
 
       - name: Build Debug APK
+        env:
+          ANDROID_DEBUG_KEYSTORE_PATH: ${{ github.workspace }}/debug.keystore
+          ANDROID_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          ANDROID_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          ANDROID_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
         run: ./gradlew --no-daemon :app:assembleDebug
 
       - name: Verify APK
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
-          test -n "$APKSIGNER"
+          test -n "$APKSIGNER" || { echo "::error::Could not locate Android apksigner."; exit 1; }
           "$APKSIGNER" verify --verbose --print-certs "$APK"
+          ACTUAL_SHA1="$("$APKSIGNER" verify --print-certs "$APK" | sed -nE 's/.*certificate SHA-1 digest: ([0-9A-Fa-f:]+).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          EXPECTED_SHA1="${{ steps.restore-ci-debug-key.outputs.sha1 }}"
+          echo "APK signer SHA-1: $ACTUAL_SHA1"
+          echo "Expected persistent CI debug keystore SHA-1: $EXPECTED_SHA1"
+          test -n "$EXPECTED_SHA1" || { echo "::error::Expected signing fingerprint was not exported."; exit 1; }
+          test "$ACTUAL_SHA1" = "$EXPECTED_SHA1" || { echo "::error::APK signer does not match the persistent CI debug keystore."; exit 1; }
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

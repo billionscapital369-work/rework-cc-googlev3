@@ -115,9 +115,38 @@ Admin PWA QR/share/print card uses https://gen-lang-client-0473210133.web.app an
 ## 8. Build and release information
 
 Android package: com.aistudio.clinicqueue.mvrkpx
-Permanent signing keystore is stored locally by owner at C:\Users\Administrator\clinicqueue-final.keystore; alias clinicqueue. Never commit keystore or passwords.
+Permanent release signing keystore is stored locally by owner at C:\Users\Administrator\clinicqueue-final.keystore; alias clinicqueue. Never commit keystore or passwords.
 Registered signing SHA-1: 208e4407ca57e28b1333cee42f98c8af31185505
 Registered signing SHA-256: 8dfe50a49f666ff4f7140ffe79089ddb50d902e3cfab6fe09b1d26d34d20255a
+
+### Persistent CI Debug Signing Configuration (Required for Debug APKs & Google Sign-In)
+
+All Android debug CI workflows (`.github/workflows/clinicqueue-ci.yml`, `.github/workflows/clinicqueue-debug-apk.yml`, and `.github/workflows/clinicqueue-production.yml`) restore a **dedicated persistent debug keystore** rather than generating ephemeral keys. Never reuse the licensed production release keystore (`LICENSED_RELEASE_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_BASE64`) for debug builds, and never commit keystores or passwords.
+
+**Required GitHub Actions Repository Secrets:**
+- `ANDROID_DEBUG_KEYSTORE_BASE64` — Base64-encoded contents of your dedicated persistent debug keystore (`.keystore` / `.jks`).
+- `ANDROID_DEBUG_KEYSTORE_PASSWORD` — Keystore password for the persistent debug keystore.
+- `ANDROID_DEBUG_KEY_ALIAS` — Key alias inside the persistent debug keystore (e.g., `androiddebugkey`).
+- `ANDROID_DEBUG_KEY_PASSWORD` — Private key password for `ANDROID_DEBUG_KEY_ALIAS`.
+
+If any of these four secrets is missing, the Android debug CI workflows fail closed with an explicit error (no random fallback keystore is generated).
+
+**Setup & Firebase SHA-1 Registration Steps:**
+1. Create (or reuse an existing dedicated) debug keystore locally (do **not** commit the file):
+   ```powershell
+   keytool -genkeypair -v -keystore clinicqueue-ci-debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ClinicQueue CI Debug,O=Android,C=US"
+   ```
+2. Print the certificate fingerprints from that persistent debug keystore:
+   ```powershell
+   keytool -list -v -keystore clinicqueue-ci-debug.keystore -alias androiddebugkey
+   ```
+3. Register the printed **SHA-1** (and optionally **SHA-256**) in **Firebase Console** → project `gen-lang-client-0473210133` → **Project Settings** → Android app `com.aistudio.clinicqueue.mvrkpx` → **Add fingerprint**.
+4. Download the updated `google-services.json` from Firebase Console and base64-encode both files into GitHub Actions Secrets (`GOOGLE_SERVICES_JSON_BASE64` and `ANDROID_DEBUG_KEYSTORE_BASE64`) along with `ANDROID_DEBUG_KEYSTORE_PASSWORD`, `ANDROID_DEBUG_KEY_ALIAS`, and `ANDROID_DEBUG_KEY_PASSWORD`:
+   ```powershell
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("clinicqueue-ci-debug.keystore")) | Set-Clipboard
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("google-services.json")) | Set-Clipboard
+   ```
+5. Re-run `ClinicQueue Debug APK` / `ClinicQueue CI`, install the signed APK on a test device, and verify Google Sign-In end-to-end before marking Google Sign-In resolved.
 
 Owner's Windows ADB path: C:\Users\Administrator\Downloads\platform-tools
 PowerShell install:
