@@ -127,3 +127,23 @@ The D1 target `doctor_availability_plans` has corresponding business fields and 
 The source is `clinics/{clinicId}/availability/{dateKey}`, explicitly labeled legacy/backward-compatible in Firestore rules. The app reads this collection and the D1 schema has a separate `clinic_availability_plans` table. Preserve it as a distinct collection; do not merge it with doctor-specific availability or discard it because it is labeled legacy. The source rule contract requires the clinic/date/status/return/group/note/updater fields and both timestamps. The application read mapping omits timestamp fields, so the actual write paths and historical stored documents still need inspection before the exporter contract is finalized.
 
 **Implementation decision:** receptionist mapping is structurally feasible but still needs validator, insert logic, and tests. Availability migration remains blocked pending verification of actual create/update paths and timestamp presence in existing records. No Firestore production documents were queried or modified; this audit is based on repository source and security rules only.
+
+### Availability write-path follow-up (2026-12-18)
+
+#### Doctor-specific availability: create/update mismatch confirmed
+
+The Firestore branch of `saveDoctorAvailabilityPlanRange()` writes each document with `setDoc`/batch-set merge semantics and includes `updatedAt`, but omits `createdAt`. The security rules require `createdAt` on create and require it to remain unchanged on update. Therefore:
+
+- A first write for a date has no `createdAt` and is rejected by the create rule.
+- An update to a pre-existing valid document can retain its existing `createdAt` because merge semantics preserve fields not supplied in the update.
+- The code does not first read the document or distinguish create from update; the actual success of updates depends on the stored document already having a valid timestamp.
+
+Do not fix this by assigning a historical timestamp in a migration. A future application correction should use a server timestamp for genuinely new documents while preserving the existing creation timestamp on updates, with tests for both paths and Firestore rules.
+
+The same function constructs the document ID and stores `doctorId` from `doctor.id`. Elsewhere, the profile model also carries a distinct `doctor.doctorId` field, and the Cloudflare path passes `doctor.doctorId || doctor.id`. The source rule only checks that the document ID equals the stored `doctorId + '__' + dateKey`; it does not establish whether `doctor.id` and the business `doctorId` are interchangeable. The export converter must resolve the availability record to its doctor using the source doctor document identifier and preserve the target's intended doctor identifier without guessing.
+
+#### Legacy clinic-wide availability: writer not established
+
+In the inspected `src/services/clinicRepository.ts`, the Firestore branch subscribes to and reads `clinics/{clinicId}/availability`, but no write function for that collection was found. Repository code search for the collection path and likely save-function names also returned no matches. This is not proof that no historical documents exist or that no writer exists elsewhere (for example, in another module or an older app version). The Firestore rules define a create/update contract with both timestamps, while the current read mapping omits timestamps. Treat this collection as a required export inventory target, but keep its write provenance and historical timestamp completeness unresolved until the full repository/history and production data inventory are checked.
+
+**Decision:** availability remains blocked for migration. The doctor-specific first-create path is demonstrably inconsistent with current rules; clinic-wide legacy availability has no verified writer in the inspected repository path. No source code, Firebase data, or production configuration was changed in this audit.
