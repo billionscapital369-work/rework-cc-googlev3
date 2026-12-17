@@ -3,10 +3,47 @@ import { webcrypto } from "node:crypto";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export async function createAccessToken(payload, secretKey, { expiresInSeconds = 900, issuer = "clinicqueue-auth", audience = "clinicqueue-client" } = {}) {
-  if (!secretKey || typeof secretKey !== "string" || secretKey.length < 32) {
+const KNOWN_UNSAFE_SECRETS = new Set([
+  "default_super_secure_prototype_jwt_secret_32_bytes_min",
+  "changeme",
+  "placeholder",
+  "secret",
+  "jwt_secret"
+]);
+
+const PLACEHOLDER_SECRET_PATTERNS = [
+  /^replace[-_ ]?with/i,
+  /^your[-_ ]/i,
+  /^<[^>]+>$/,
+  /^todo/i,
+  /^example/i,
+  /^demo/i
+];
+
+export function assertSecureJwtSecret(secretKey) {
+  if (!secretKey || typeof secretKey !== "string") {
     throw new Error("SECURE_JWT_SECRET_REQUIRED");
   }
+  const trimmed = secretKey.trim();
+  const byteLength = encoder.encode(trimmed).length;
+  if (byteLength < 32) {
+    throw new Error("SECURE_JWT_SECRET_REQUIRED");
+  }
+  if (KNOWN_UNSAFE_SECRETS.has(trimmed.toLowerCase()) || PLACEHOLDER_SECRET_PATTERNS.some((p) => p.test(trimmed))) {
+    throw new Error("SECURE_JWT_SECRET_REQUIRED");
+  }
+  if (new Set(trimmed).size < 8) {
+    throw new Error("SECURE_JWT_SECRET_REQUIRED");
+  }
+  return trimmed;
+}
+
+export async function createAccessToken(
+  payload,
+  secretKey,
+  { expiresInSeconds = 900, issuer = "clinicqueue-auth", audience = "clinicqueue-client" } = {}
+) {
+  const validSecret = assertSecureJwtSecret(secretKey);
 
   const header = { alg: "HS256", typ: "JWT" };
   const now = Math.floor(Date.now() / 1000);
@@ -25,15 +62,17 @@ export async function createAccessToken(payload, secretKey, { expiresInSeconds =
   const encodedHeader = base64UrlEncode(JSON.stringify(header));
   const encodedBody = base64UrlEncode(JSON.stringify(body));
   const signingInput = `${encodedHeader}.${encodedBody}`;
-  
-  const signature = await signHmacSha256(signingInput, secretKey);
+
+  const signature = await signHmacSha256(signingInput, validSecret);
   return `${signingInput}.${signature}`;
 }
 
-export async function verifyAccessToken(token, secretKey, { expectedIssuer = "clinicqueue-auth", expectedAudience = "clinicqueue-client" } = {}) {
-  if (!secretKey || typeof secretKey !== "string" || secretKey.length < 32) {
-    throw new Error("SECURE_JWT_SECRET_REQUIRED");
-  }
+export async function verifyAccessToken(
+  token,
+  secretKey,
+  { expectedIssuer = "clinicqueue-auth", expectedAudience = "clinicqueue-client" } = {}
+) {
+  const validSecret = assertSecureJwtSecret(secretKey);
   if (!token || typeof token !== "string") throw new Error("INVALID_TOKEN");
   const parts = token.split(".");
   if (parts.length !== 3) throw new Error("INVALID_TOKEN_FORMAT");
@@ -52,7 +91,7 @@ export async function verifyAccessToken(token, secretKey, { expectedIssuer = "cl
   }
 
   const signingInput = `${encodedHeader}.${encodedBody}`;
-  const expectedSignature = await signHmacSha256(signingInput, secretKey);
+  const expectedSignature = await signHmacSha256(signingInput, validSecret);
   if (!timingSafeEqualStr(signature, expectedSignature)) {
     throw new Error("INVALID_TOKEN_SIGNATURE");
   }
@@ -68,7 +107,7 @@ export async function verifyAccessToken(token, secretKey, { expectedIssuer = "cl
   if (!body.exp || typeof body.exp !== "number") {
     throw new Error("TOKEN_MISSING_EXPIRATION");
   }
-  if (body.exp < now) {
+  if (body.exp <= now) {
     throw new Error("TOKEN_EXPIRED");
   }
 

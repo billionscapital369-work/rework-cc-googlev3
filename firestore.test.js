@@ -1,10 +1,10 @@
-const {
+import {
   initializeTestEnvironment,
   assertFails,
   assertSucceeds,
-} = require("@firebase/rules-unit-testing");
-const { test, before, after, beforeEach } = require("node:test");
-const fs = require("node:fs");
+} from "@firebase/rules-unit-testing";
+import { test, before, after, beforeEach } from "node:test";
+import fs from "node:fs";
 
 let testEnv;
 function licensedContext(uid, extraClaims = {}) {

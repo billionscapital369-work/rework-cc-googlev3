@@ -1,9 +1,9 @@
-const {
+import {
   initializeTestEnvironment,
   assertFails,
   assertSucceeds,
-} = require("@firebase/rules-unit-testing");
-const { test, before, after } = require("node:test");
+} from "@firebase/rules-unit-testing";
+import { test, before, after } from "node:test";
 
 const PROJECT_ID = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "demo-clinicqueue";
 const CLINIC_PROJECT = "demo-clinicqueue";

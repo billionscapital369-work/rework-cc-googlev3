@@ -27,8 +27,10 @@ jobs:
     outputs:
       android: ${{ steps.filter.outputs.android }}
       pwa: ${{ steps.filter.outputs.pwa }}
+      web_portal: ${{ steps.filter.outputs.web_portal }}
       functions: ${{ steps.filter.outputs.functions }}
       clinic_api: ${{ steps.filter.outputs.clinic_api }}
+      cloudflare_prototype: ${{ steps.filter.outputs.cloudflare_prototype }}
       firestore: ${{ steps.filter.outputs.firestore }}
     steps:
       - name: Run full verification for every Licensed branch push
@@ -36,8 +38,10 @@ jobs:
         run: |
           echo "android=true" >> "$GITHUB_OUTPUT"
           echo "pwa=true" >> "$GITHUB_OUTPUT"
+          echo "web_portal=true" >> "$GITHUB_OUTPUT"
           echo "functions=true" >> "$GITHUB_OUTPUT"
           echo "clinic_api=true" >> "$GITHUB_OUTPUT"
+          echo "cloudflare_prototype=true" >> "$GITHUB_OUTPUT"
           echo "firestore=true" >> "$GITHUB_OUTPUT"
 
   android:
@@ -47,13 +51,27 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+      - name: Restore Firebase configuration
+        env:
+          FIREBASE_CONFIG: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "Firebase configuration found."
+          elif [ -n "$FIREBASE_CONFIG" ]; then
+            printf '%s' "$FIREBASE_CONFIG" | base64 --decode > app/google-services.json
+          else
+            echo "::error::Missing app/google-services.json or GOOGLE_SERVICES_JSON_BASE64 secret."
+            exit 1
+          fi
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
       - name: Generate temporary CI debug signing key
         id: create-ci-signing-key
         run: |
@@ -116,7 +134,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Install PWA dependencies
         run: npm install --no-audit --no-fund
         working-directory: patient-pwa
@@ -130,6 +148,25 @@ jobs:
           path: patient-pwa/dist/
           if-no-files-found: error
           retention-days: 14
+
+  web-portal-build:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.web_portal == 'true'
+    name: Typecheck and build Web Portal
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install root web dependencies
+        run: npm install --no-audit --no-fund
+      - name: Typecheck web portal
+        run: npm run lint
+      - name: Build web portal
+        run: npm run build
 
   functions-unit:
     needs: changes
@@ -153,10 +190,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Install test dependencies
         run: npm install --no-save firebase@^11 @firebase/rules-unit-testing@^4 firebase-tools@^14
       - name: Run Firestore rules tests once
@@ -182,3 +224,18 @@ jobs:
       - name: Run clinic API security tests
         run: npm test
         working-directory: clinic-api
+
+  cloudflare-prototype-unit:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.cloudflare_prototype == 'true'
+    name: Cloudflare prototype security tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Cloudflare prototype tests
+        run: npm test --prefix cloudflare-prototype

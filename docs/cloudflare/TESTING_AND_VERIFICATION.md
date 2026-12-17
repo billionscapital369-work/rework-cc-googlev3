@@ -1,54 +1,44 @@
 # Testing & Verification Report
 
-## 1. Test Suite Summary
-The isolated Cloudflare migration prototype includes 27 comprehensive automated tests running against the real Node 22 built-in SQLite engine (`node:sqlite`). All tests pass with zero failures and execute in ~1.5 seconds without mock dependencies.
+## 1. Executed & Verified Suites (Node.js Container)
 
-```bash
-npm --prefix cloudflare-prototype test
-# Output: 27/27 tests passed (0 failed, 0 skipped)
-```
+1. **`cloudflare-prototype` Security & Prototype Suite** (`npm --prefix cloudflare-prototype test`):
+   - **35/35 tests passed** (`node:sqlite` real SQLite harness, 0 skipped, 0 failed):
+     - `tests/auth/auth.test.js` (13 tests): PBKDF2-SHA256 hashing, HS256 JWT validation, refresh rotation + family reuse revocation, logout, password reset single-use/expiry, rate-limit lockout recovery, RS256 Google OIDC verification, JWKS key rotation, identity mismatch defense, atomic DB rollback.
+     - `tests/clinic-queue-room.test.js` (4 tests): Multi-doctor independent monotonic queues, capacity & Sunday holiday overrides, reassignment history, pre-commit rollback.
+     - `tests/config-guard.test.js` (3 tests): Missing binding fail-closed, placeholder/default JWT secret & wildcard origin rejection, valid config acceptance.
+     - `tests/d1-schema.test.js` (2 tests): Idempotent migrations (`0001`–`0004`) and foreign key/CHECK constraints across D1 tables including `staff_invitations`.
+     - `tests/migrator.test.js` (1 test): Firestore-to-D1 dry-run validation & checksum reconciliation.
+     - `tests/outbox-and-ws.test.js` (3 tests): Outbox transient failure/daily-close guard, DO cold hydration from D1, hibernated WebSocket PII scrubbing.
+     - `tests/security-hardening.test.js` (8 tests):
+       - Missing/default `SESSION_JWT_SECRET` fail-closed across auth/edge routes.
+       - Strict CORS origin checks (`403 CORS_DENIED`) and `X-Role` header exclusion.
+       - HTTP `claim-account` `403 FORBIDDEN_CALLER_IDP_OVERRIDE` on caller `testJwks`/`expectedGoogleClientId`/`jwksUrl`/`issuer` + strict boolean `email_verified === true`.
+       - Account claim duplicate-account prevention & rollback safety.
+       - `PATIENT`-only self-registration + clinic-admin `staff_invitations` (clinic isolation, identity binding, expiry, single-use).
+       - `CF-Connecting-IP` rate throttling (ignores `X-Forwarded-For` / body `clientIp`).
+       - DO WebSocket auth fail-closed, clinic staff role isolation, `tokenExp` expiry (`4001 TOKEN_EXPIRED`), `REAUTHENTICATE`, and `callNextPatient` role checks.
+       - Master Licence `{ projectId }` POST verification (`TRIAL`, `LIFETIME`, `PAUSED`, `EXPIRED`, `NOT_FOUND`, `WRONG_PROJECT`, `503`).
+     - `tests/worker-router.test.js` (1 test): End-to-end router dispatch with Master Licence & `PATIENT`-only registration.
+
+2. **`clinic-api` Production Worker Tests** (`npm --prefix clinic-api test`):
+   - **39/39 tests passed** (`auth-core`, `booking-core`, `booking-consistency-design`, `firestore-rest`, `license-session`).
+
+3. **Firebase Cloud Functions Core Tests** (`npm --prefix functions test`):
+   - **14/14 tests passed** (`booking-core`).
+
+4. **Web Portal & Patient PWA Builds**:
+   - Root Web Portal (`npm run lint && npm run build`): TypeScript typecheck & Vite production bundle succeeded.
+   - Patient PWA (`npm --prefix patient-pwa run build`): TypeScript project build & Vite production bundle succeeded.
+
+5. **Firestore Rules ESM Syntax Checks**:
+   - `node --check firestore.test.js` and `node --check licensing-poc/firestore-claims.test.js` succeeded cleanly.
 
 ---
 
-## 2. Test Catalog & Coverage Matrix
+## 2. CI-Verified Only (Not Executed in Container)
 
-### 2.1 First-Party Authentication & Security (`tests/auth/auth.test.js` — 13 Tests)
-1. **Password Hashing & Constant-Time Verification**: Validates 100,000 PBKDF2 iterations and timing-attack-immune hex comparison.
-2. **Access Token Enforcements**: Asserts strict HS256 algorithm check, required claims (`uid`, `role`, `iss`, `aud`), and 15-minute TTL.
-3. **Session Lifecycle & Token Rotation**: Tests login, access token issuance, refresh token rotation, and single-use invalidation.
-4. **Logout & Session Revocation**: Confirms that logging out marks the refresh token family revoked.
-5. **Password Reset Single-Use & Expiry**: Verifies 15-minute TTL and blocks token replay.
-6. **Rate Throttling & Lockout Recovery**: Confirms that 5 consecutive failed logins trigger 15-minute lockout and recovers after expiry.
-7. **Secure Account Claiming**: Verifies cryptographic IdP assertion requirement and admin authorization guard.
-8. **Concurrency & Race Condition Tests**: Simulates concurrent refresh token requests, proving exactly one succeeds and duplicates trigger `REFRESH_TOKEN_REUSE_DETECTED`.
-9. **Email Enumeration Protection**: Confirms generic authentication error messages on invalid email or wrong password.
-10. **Google OIDC RS256 Verification**: Tests signature tampering, expired tokens, untrusted issuers, and unverified emails.
-11. **JWKS Rotation Cache**: Asserts dynamic cache invalidation when a token with a new key ID (`kid`) is received.
-12. **Identity Divergence Defense**: Confirms that account claiming fails if the verified Google sub or email diverges from target.
-13. **Database Failure Injection**: Tests atomicity and verifies zero partial state remains on simulated database failure.
-
-### 2.2 Live Queue Engine (`tests/clinic-queue-room.test.js` — 4 Tests)
-14. **Multi-Doctor Sequential Numbering**: Verifies that Doctor A and Doctor B receive independent sequential queue numbers (`D-dr1-001`, `D-dr2-001`).
-15. **Capacity Limits & Sunday Holiday Rules**: Enforces clinic capacity and receptionist override permissions.
-16. **Appointment Reassignment**: Verifies moving appointments between doctors/dates while preserving reassignment history.
-17. **Pre-Commit Rollback**: Confirms that SQLite transaction errors roll back counters and appointments completely without skipped numbers.
-
-### 2.3 Configuration Guard (`tests/config-guard.test.js` — 3 Tests)
-18. **Fail-Closed on Missing Bindings**: Verifies throws when `DB` or `CLINIC_QUEUE_ROOM` is missing.
-19. **Placeholder Secret Rejection**: Blocks placeholder strings like `CHANGEME` or `replace-with-secret`.
-20. **Valid Configuration Pass**: Confirms clean validation when all bindings and secrets are correct.
-
-### 2.4 D1 Relational Schema (`tests/d1-schema.test.js` — 2 Tests)
-21. **Clean Migration Application**: Verifies that migrations `0001`, `0002`, `0003` apply idempotently.
-22. **Foreign Keys & CHECK Constraints**: Enforces data integrity rules across all 25 tables.
-
-### 2.5 Outbox & Real-time WebSockets (`tests/outbox-and-ws.test.js` — 3 Tests)
-23. **Outbox Resilience & Daily Close Guard**: Proves that uncommitted outbox events block daily register closure until drained.
-24. **Cold Hydration from D1**: Proves that evicting a Durable Object and cold-restarting it from D1 preserves exact queue sequences.
-25. **Hibernated WebSockets PII Scrubbing**: Validates that patients receive scrubbed updates while staff receive full operational deltas.
-
-### 2.6 Worker API Router (`tests/worker-router.test.js` — 1 Test)
-26. **Unified Worker Routing**: Validates `/health`, CORS preflight, registration, login, and authenticated `/v1/auth/me`.
-
-### 2.7 Data Migration Tool (`tests/migrator.test.js` — 1 Test)
-27. **Firestore-to-D1 Migrator**: Verifies dry-run pre-validation, checksum reconciliation, and execute writes.
+Because Java / Android SDK and the Firebase Emulator Suite are not installed inside the container sandbox:
+- **Android Debug APK & Robolectric Unit Tests** (`./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest`, including `CloudflareRepositoryTest.kt`): Configured under JDK 21 + fail-closed `GOOGLE_SERVICES_JSON_BASE64` restoration in `.github/workflows/clinicqueue-ci.yml`; runs in GitHub Actions CI.
+- **Firestore Security Rules Emulator Suite** (`npx firebase emulators:exec ... "node --test firestore.test.js licensing-poc/firestore-claims.test.js"`): Configured under JDK 21 + Node 22 in `.github/workflows/clinicqueue-ci.yml`; runs in GitHub Actions CI.
+- **Live Cloudflare Workers / D1 / DO Deployment**: Intentionally not executed; D1/DO behavior is verified against local Node 22 `node:sqlite` harnesses.

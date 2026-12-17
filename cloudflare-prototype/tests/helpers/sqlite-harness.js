@@ -101,10 +101,19 @@ export function applyMigrationsToD1(d1) {
   const m1 = readFileSync(path.join(MIGRATIONS_DIR, "0001_initial_schema.sql"), "utf8");
   const m2 = readFileSync(path.join(MIGRATIONS_DIR, "0002_indexes_and_outbox.sql"), "utf8");
   const m3 = readFileSync(path.join(MIGRATIONS_DIR, "0003_auth_schema.sql"), "utf8");
+  const m4 = readFileSync(path.join(MIGRATIONS_DIR, "0004_security_hardening.sql"), "utf8");
   d1.exec(m1);
   d1.exec(m2);
   d1.exec(m3);
-  return { applied: ["0001_initial_schema.sql", "0002_indexes_and_outbox.sql", "0003_auth_schema.sql"] };
+  d1.exec(m4);
+  return {
+    applied: [
+      "0001_initial_schema.sql",
+      "0002_indexes_and_outbox.sql",
+      "0003_auth_schema.sql",
+      "0004_security_hardening.sql"
+    ]
+  };
 }
 
 /**

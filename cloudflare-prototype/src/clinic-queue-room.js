@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { verifyAccessToken } from "./auth/token-manager.js";
 import {
   clinicIssuedCount,
   currentIstDateKey,
@@ -18,6 +19,11 @@ import {
   validateWalkInBooking,
   walkInIdempotencyKey
 } from "./booking-rules.js";
+
+const VALID_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const VALID_DATE_RE = /^20\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const MAX_WS_MESSAGE_BYTES = 4096;
+const STAFF_ROLES = new Set(["OWNER", "ADMIN", "DOCTOR", "RECEPTIONIST"]);
 
 /**
  * ClinicQueueRoom — Isolated Phase 2 Durable Object Prototype (1 instance per clinicId).
@@ -503,13 +509,51 @@ export class ClinicQueueRoom {
     return null;
   }
 
+  resolveMemberRole(clinic, actorUid) {
+    if (!actorUid) return null;
+    if (clinic && clinic.owner_uid === actorUid) return "OWNER";
+    const membership = this.sql
+      .exec("SELECT is_owner, is_staff, is_doctor, is_receptionist, active FROM do_memberships WHERE uid = ?", actorUid)
+      .one();
+    if (membership && membership.active === 1) {
+      if (membership.is_owner === 1) return "OWNER";
+      if (membership.is_receptionist === 1) return "RECEPTIONIST";
+      if (membership.is_doctor === 1) return "DOCTOR";
+      if (membership.is_staff === 1) return "STAFF";
+    }
+    const doctorMatch = this.sql
+      .exec("SELECT doctor_id FROM do_doctors WHERE uid = ? AND active = 1 AND is_removed = 0", actorUid)
+      .one();
+    if (doctorMatch) return "DOCTOR";
+    return null;
+  }
+
   requireReceptionistOrOwner(clinic, actorUid) {
+    if (!actorUid) throw new Error("UNAUTHENTICATED");
     if (clinic.owner_uid === actorUid) return "OWNER";
     const membership = this.sql
       .exec("SELECT is_owner, is_receptionist, active FROM do_memberships WHERE uid = ?", actorUid)
       .one();
     if (membership && membership.active === 1 && (membership.is_owner === 1 || membership.is_receptionist === 1)) {
       return membership.is_owner === 1 ? "OWNER" : "RECEPTIONIST";
+    }
+    throw new Error("FORBIDDEN");
+  }
+
+  requireDoctorOrReceptionistOrOwner(clinic, doctor, actorUid) {
+    if (!actorUid) throw new Error("UNAUTHENTICATED");
+    if (clinic.owner_uid === actorUid) return "OWNER";
+    const membership = this.sql
+      .exec("SELECT is_owner, is_receptionist, is_doctor, active FROM do_memberships WHERE uid = ?", actorUid)
+      .one();
+    if (membership && membership.active === 1 && (membership.is_owner === 1 || membership.is_receptionist === 1)) {
+      return membership.is_owner === 1 ? "OWNER" : "RECEPTIONIST";
+    }
+    if (doctor && doctor.uid && doctor.uid === actorUid && doctor.active === 1 && doctor.is_removed === 0) {
+      return "DOCTOR";
+    }
+    if (membership && membership.active === 1 && membership.is_doctor === 1 && doctor && !doctor.uid) {
+      return "DOCTOR";
     }
     throw new Error("FORBIDDEN");
   }
@@ -522,6 +566,7 @@ export class ClinicQueueRoom {
 
   async bookOnline(identity, input, options = {}) {
     this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
     const booking = validateOnlineBooking(input);
     const todayKey = options.todayKey || currentIstDateKey();
     const now = options.nowIso || new Date().toISOString();
@@ -1392,12 +1437,14 @@ export class ClinicQueueRoom {
 
   async callNextPatient(identity, { clinicId, doctorId, operatingDate, nowIso }) {
     this.ensureSchema();
+    if (!identity || !identity.uid) throw new Error("UNAUTHENTICATED");
     const now = nowIso || new Date().toISOString();
     const result = this.ctx.storage.transactionSync(() => {
       const clinic = this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one();
       if (!clinic) throw new Error("CLINIC_NOT_FOUND");
       const doctor = this.getTransactionalDoctor(doctorId, clinic);
       if (!doctor) throw new Error("DOCTOR_UNAVAILABLE");
+      const actorRole = this.requireDoctorOrReceptionistOrOwner(clinic, doctor, identity.uid);
 
       // Enforce single IN_CONSULTATION per doctor per operatingDate
       const inConsult = this.sql
@@ -1449,7 +1496,7 @@ export class ClinicQueueRoom {
         clinic_id: clinicId,
         id: randomUUID().replace(/-/g, ""),
         actor_uid: identity.uid,
-        actor_role: doctor.uid === identity.uid ? "DOCTOR" : "RECEPTIONIST",
+        actor_role: actorRole,
         action: "CALL_NEXT_PATIENT",
         target_id: next.id,
         details: `Called ${next.queue_label} for ${doctor.name}`,
@@ -1574,45 +1621,142 @@ export class ClinicQueueRoom {
     return res;
   }
 
+  isSocketTokenExpired(meta) {
+    if (!meta || meta.tokenExp === null || meta.tokenExp === undefined) return false;
+    const expNum = Number(meta.tokenExp);
+    if (!Number.isFinite(expNum)) return true;
+    return expNum <= Math.floor(Date.now() / 1000);
+  }
+
   /**
    * WebSocket Hibernation support:
    * Patients receive non-PII queue state updates (no mobileNumber, no village, no patientName).
    * Staff sockets receive full queue snapshot updates.
    */
-  handleWebSocketUpgrade(ws, { role = "PATIENT", doctorId = "", operatingDate = "" } = {}) {
+  handleWebSocketUpgrade(
+    ws,
+    { uid = "", clinicId = "", role = "PATIENT", doctorId = "", operatingDate = "", tokenExp = null } = {}
+  ) {
     if (typeof this.ctx.acceptWebSocket === "function") {
       this.ctx.acceptWebSocket(ws);
     }
     if (typeof ws.serializeAttachment === "function") {
       ws.serializeAttachment({
+        uid,
+        clinicId,
         role,
         doctorId,
         operatingDate,
+        tokenExp,
         connectedAt: new Date().toISOString()
       });
     }
     return ws;
   }
 
+  async _handleWsReauthenticate(ws, parsed, meta) {
+    try {
+      const jwtSecret = this.env?.SESSION_JWT_SECRET;
+      if (!jwtSecret || typeof parsed.accessToken !== "string" || !parsed.accessToken) {
+        throw new Error("UNAUTHENTICATED");
+      }
+      const claims = await verifyAccessToken(parsed.accessToken, jwtSecret);
+      if (meta?.uid && claims.uid !== meta.uid) {
+        throw new Error("TOKEN_UID_MISMATCH");
+      }
+      const clinic = meta?.clinicId
+        ? this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", meta.clinicId).one()
+        : this.sql.exec("SELECT * FROM do_clinic_state LIMIT 1").one();
+      const memberRole = clinic ? this.resolveMemberRole(clinic, claims.uid) : null;
+      const effectiveRole = memberRole || "PATIENT";
+
+      if (typeof ws.serializeAttachment === "function") {
+        ws.serializeAttachment({
+          ...(meta || {}),
+          uid: claims.uid,
+          role: effectiveRole,
+          tokenExp: claims.exp
+        });
+      }
+      ws.send(JSON.stringify({ type: "REAUTHENTICATED", role: effectiveRole, exp: claims.exp }));
+      return { reauthenticated: true, role: effectiveRole, exp: claims.exp };
+    } catch {
+      try {
+        ws.send(JSON.stringify({ type: "ERROR", error: "TOKEN_EXPIRED" }));
+      } catch {}
+      try {
+        ws.close(4001, "TOKEN_EXPIRED");
+      } catch {}
+      return { reauthenticated: false, error: "TOKEN_EXPIRED" };
+    }
+  }
+
   webSocketMessage(ws, message) {
-    const raw = typeof message === "string" ? message : String(message || "");
-    if (raw === "PING") {
+    if (typeof message !== "string" || message.length > MAX_WS_MESSAGE_BYTES) {
+      try {
+        ws.send(JSON.stringify({ type: "ERROR", error: "INVALID_WS_MESSAGE" }));
+      } catch {}
+      return;
+    }
+
+    const meta = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : {};
+
+    if (message === "PING") {
+      if (this.isSocketTokenExpired(meta)) {
+        try {
+          ws.send(JSON.stringify({ type: "ERROR", error: "TOKEN_EXPIRED" }));
+        } catch {}
+        try {
+          ws.close(4001, "TOKEN_EXPIRED");
+        } catch {}
+        return;
+      }
       ws.send(JSON.stringify({ type: "PONG", ts: Date.now() }));
       return;
     }
+
+    let parsed;
     try {
-      const parsed = JSON.parse(raw);
-      if (parsed?.type === "SUBSCRIBE" && typeof ws.serializeAttachment === "function") {
-        const current = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : {};
-        ws.serializeAttachment({
-          ...current,
-          doctorId: parsed.doctorId || current.doctorId || "",
-          operatingDate: parsed.operatingDate || current.operatingDate || ""
-        });
-        ws.send(JSON.stringify({ type: "SUBSCRIBED", doctorId: parsed.doctorId || "", operatingDate: parsed.operatingDate || "" }));
-      }
+      parsed = JSON.parse(message);
     } catch {
-      // Ignore malformed client WS messages without crashing DO
+      try {
+        ws.send(JSON.stringify({ type: "ERROR", error: "INVALID_WS_MESSAGE" }));
+      } catch {}
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+
+    if (parsed.type === "REAUTHENTICATE") {
+      return this._handleWsReauthenticate(ws, parsed, meta);
+    }
+
+    if (this.isSocketTokenExpired(meta)) {
+      try {
+        ws.send(JSON.stringify({ type: "ERROR", error: "TOKEN_EXPIRED" }));
+      } catch {}
+      try {
+        ws.close(4001, "TOKEN_EXPIRED");
+      } catch {}
+      return;
+    }
+
+    if (parsed.type === "SUBSCRIBE" && typeof ws.serializeAttachment === "function") {
+      const nextDoctorId = parsed.doctorId === undefined ? meta.doctorId || "" : String(parsed.doctorId || "");
+      const nextOperatingDate =
+        parsed.operatingDate === undefined ? meta.operatingDate || "" : String(parsed.operatingDate || "");
+      if ((nextDoctorId && !VALID_ID_RE.test(nextDoctorId)) || (nextOperatingDate && !VALID_DATE_RE.test(nextOperatingDate))) {
+        ws.send(JSON.stringify({ type: "ERROR", error: "INVALID_SUBSCRIBE_PARAMS" }));
+        return;
+      }
+      ws.serializeAttachment({
+        ...meta,
+        doctorId: nextDoctorId,
+        operatingDate: nextOperatingDate
+      });
+      ws.send(JSON.stringify({ type: "SUBSCRIBED", doctorId: nextDoctorId, operatingDate: nextOperatingDate }));
     }
   }
 
@@ -1634,10 +1778,21 @@ export class ClinicQueueRoom {
 
     for (const ws of sockets) {
       const meta = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : { role: "PATIENT" };
+      if (this.isSocketTokenExpired(meta)) {
+        pruned += 1;
+        try {
+          ws.send(JSON.stringify({ type: "ERROR", error: "TOKEN_EXPIRED" }));
+        } catch {}
+        try {
+          ws.close(4001, "TOKEN_EXPIRED");
+        } catch {}
+        continue;
+      }
+
       if (meta?.operatingDate && meta.operatingDate !== operatingDate) continue;
       if (meta?.doctorId && meta.doctorId !== doctorId) continue;
 
-      const isStaff = ["OWNER", "ADMIN", "DOCTOR", "RECEPTIONIST"].includes(meta?.role);
+      const isStaff = STAFF_ROLES.has(meta?.role);
       const payload = isStaff
         ? {
             type: eventType,
@@ -1675,22 +1830,74 @@ export class ClinicQueueRoom {
   async fetch(request) {
     this.ensureSchema();
     const url = new URL(request.url);
-
-    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
-      const role = request.headers.get("X-Role") || "PATIENT";
-      const doctorId = url.searchParams.get("doctorId") || "";
-      const operatingDate = url.searchParams.get("operatingDate") || "";
-      this.handleWebSocketUpgrade(server, { role, doctorId, operatingDate });
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
     const json = (data, status = 200) =>
       new Response(JSON.stringify(data), {
         status,
         headers: { "Content-Type": "application/json; charset=utf-8" }
       });
+
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      // Fail closed: require authenticated user identity and token expiration
+      const authHeader = request.headers.get("Authorization") || "";
+      const bearerMatch = /^Bearer\s+([A-Za-z0-9._~-]+)$/i.exec(authHeader);
+      let verifiedUid = request.headers.get("X-Verified-Uid") || "";
+      let verifiedRoleHeader = request.headers.get("X-Verified-Role") || "";
+      let tokenExpRaw = request.headers.get("X-Verified-Token-Exp");
+      let tokenExp = tokenExpRaw ? Number(tokenExpRaw) : NaN;
+
+      if (bearerMatch && this.env?.SESSION_JWT_SECRET) {
+        try {
+          const claims = await verifyAccessToken(bearerMatch[1], this.env.SESSION_JWT_SECRET);
+          verifiedUid = claims.uid;
+          verifiedRoleHeader = claims.role || "PATIENT";
+          tokenExp = Number(claims.exp);
+        } catch (err) {
+          return json({ error: err.message || "UNAUTHENTICATED" }, 401);
+        }
+      }
+
+      if (!verifiedUid || !Number.isFinite(tokenExp)) {
+        return json({ error: "UNAUTHENTICATED" }, 401);
+      }
+      if (tokenExp <= Math.floor(Date.now() / 1000)) {
+        return json({ error: "TOKEN_EXPIRED" }, 401);
+      }
+
+      const clinicId = url.searchParams.get("clinicId") || "";
+      const doctorId = url.searchParams.get("doctorId") || "";
+      const operatingDate = url.searchParams.get("operatingDate") || "";
+      if ((doctorId && !VALID_ID_RE.test(doctorId)) || (operatingDate && !VALID_DATE_RE.test(operatingDate))) {
+        return json({ error: "INVALID_PARAMS" }, 400);
+      }
+
+      const clinic = clinicId
+        ? this.sql.exec("SELECT * FROM do_clinic_state WHERE clinic_id = ?", clinicId).one()
+        : this.sql.exec("SELECT * FROM do_clinic_state LIMIT 1").one();
+
+      let effectiveRole = "PATIENT";
+      if (clinic) {
+        const memberRole = this.resolveMemberRole(clinic, verifiedUid);
+        const requestedStaffRole = STAFF_ROLES.has(request.headers.get("X-Role") || "") || STAFF_ROLES.has(verifiedRoleHeader);
+        if (requestedStaffRole && !memberRole) {
+          return json({ error: "FORBIDDEN" }, 403);
+        }
+        effectiveRole = memberRole || "PATIENT";
+      } else if (STAFF_ROLES.has(verifiedRoleHeader)) {
+        effectiveRole = verifiedRoleHeader;
+      }
+
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.handleWebSocketUpgrade(server, {
+        uid: verifiedUid,
+        clinicId: clinic?.clinic_id || clinicId,
+        role: effectiveRole,
+        doctorId,
+        operatingDate,
+        tokenExp
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
 
     try {
       if (url.pathname === "/snapshot" && request.method === "GET") {
@@ -1698,6 +1905,22 @@ export class ClinicQueueRoom {
         const doctorId = url.searchParams.get("doctorId") || "";
         const snapshot = this.getDoctorQueueSnapshot(operatingDate, doctorId);
         return json({ snapshot });
+      }
+
+      if (url.pathname === "/sync-membership" && request.method === "POST") {
+        const body = await request.json();
+        if (!body?.uid) return json({ error: "INVALID_PARAMS" }, 400);
+        this.sql.exec(
+          `INSERT OR REPLACE INTO do_memberships (uid, is_owner, is_staff, is_doctor, is_receptionist, active)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          body.uid,
+          body.isOwner ? 1 : 0,
+          body.isStaff ? 1 : 0,
+          body.isDoctor ? 1 : 0,
+          body.isReceptionist ? 1 : 0,
+          body.active === false ? 0 : 1
+        );
+        return json({ synced: true });
       }
 
       if (url.pathname === "/book-online" && request.method === "POST") {
@@ -1731,7 +1954,9 @@ export class ClinicQueueRoom {
 
       return json({ error: "DO_ROUTE_NOT_FOUND" }, 404);
     } catch (err) {
-      return json({ error: err.message || "DO_REQUEST_FAILED" }, 400);
+      const code = err?.message || "DO_REQUEST_FAILED";
+      const status = code === "UNAUTHENTICATED" ? 401 : code === "FORBIDDEN" ? 403 : 400;
+      return json({ error: code }, status);
     }
   }
 }

@@ -1,48 +1,25 @@
 # Android Native Application Integration Guide
 
-## 1. Overview
-The ClinicQueue native Android application (`app/`) integrates with the Cloudflare backend through `com.example.data.CloudflareRepository.kt`.
-
-By moving away from Firebase Authentication, Firestore listeners, and Firebase Cloud Messaging (FCM), the Android application achieves complete independence from Google Play Services, allowing it to run smoothly on any Android device, custom AOSP ROMs, and low-cost tablets.
-
----
-
-## 2. Architecture & Responsibilities
-
-```
-+--------------------------------------------------------------------+
-|                         Android Application                        |
-+---------------------------------+----------------------------------+
-|          UI / Compose           |    ViewModels (StateFlow)        |
-+---------------------------------+----------------------------------+
-                                  │
-                                  ▼
-+--------------------------------------------------------------------+
-|                  CloudflareRepository.kt                           |
-+---------------------------------+----------------------------------+
-|  1. Encrypted Token Storage     |  4. Online / Walk-in Booking     |
-|  2. First-Party Auth (REST)     |  5. Queue Status Transitions     |
-|  3. Public Directory Queries    |  6. Live WebSocket Queue Flow    |
-+---------------------------------+----------------------------------+
-                                  │
-                                  ▼
-                 HTTPS / WSS to Cloudflare Worker
-```
+## 1. Overview & Default Backend Mode
+The ClinicQueue Android app (`app/`) continues using Firebase (`ClinicRepository.kt`, Firestore, Firebase Auth, FCM) by default.  
+`app/src/main/java/com/example/data/BackendModeConfig.kt` enforces `BackendMode.FIREBASE` unless Cloudflare mode is explicitly enabled with valid HTTPS `https://` API and `wss://` WebSocket endpoints.
 
 ---
 
-## 3. Key Components
+## 2. Security & Token Storage (`CloudflareRepository.kt`)
 
-### 3.1 First-Party Authentication
-- Handled via `CloudflareRepository.login(email, password)` and `register()`.
-- Access and Refresh tokens are persisted in private SharedPreferences (`clinicqueue_cf_auth`).
-- Transparent token refresh: When an API request encounters HTTP 401, the repository intercepts the failure, exchanges the refresh token via `/v1/auth/refresh`, and transparently replays the original request.
+### 2.1 Hardware-Backed Encrypted Storage
+- `KeystoreEncryptedTokenStore` generates and stores a non-exportable 256-bit AES-GCM key in `AndroidKeyStore` (`clinicqueue_cf_auth_aes256_v1`).
+- Access and refresh tokens are encrypted with random 12-byte IVs and persisted as Base64 `iv:ciphertext` strings in private `SharedPreferences`.
+- Plaintext fallback is prohibited: decryption or keystore initialization failures clear stored tokens fail-closed so the user cleanly re-authenticates.
 
-### 3.2 Real-time Queue Alerts (WebSocket Foreground Service)
-- Replaces Firebase Cloud Messaging (FCM) with a low-overhead, persistent WebSocket connection to `/v1/queue/ws`.
-- Connects using standard OkHttp WebSocket client.
-- When the doctor calls the next patient (`PATIENT_CALLED`), the WebSocket delivers the event instantly to the Android app.
-- Triggers native text-to-speech (TTS) voice announcements and notification chimes without external push notification services.
+### 2.2 Single-Flight Refresh & Contract Alignment
+- All auth responses parse nested `{ accessToken, refreshToken, expiresIn, user: { uid, email, role, clinicId } }` envelopes.
+- `registerPatient()` strictly sets `role = "PATIENT"` (privileged staff accounts are provisioned via `acceptStaffInvitation()`).
+- Concurrent 401 responses serialize through a `kotlinx.coroutines.sync.Mutex` (`refreshMutex`) so rotated refresh tokens are never doubly consumed or trigger reuse-detection lockouts.
 
-### 3.3 Zero-Mock Fail-Closed Guarantee
-`CloudflareRepository.kt` does not contain fallback sample data or demo bypasses. If the network or backend is unreachable, it propagates explicit `IllegalStateException` or `IOException` to the ViewModel, allowing the UI to present accurate connectivity notices to clinic staff.
+---
+
+## 3. Live WebSocket Notifications
+- Connects to authenticated `/v1/queue/ws` over `wss://` passing `Authorization: Bearer <accessToken>` on upgrade and supporting `REAUTHENTICATE` frames when tokens rotate.
+- Never falls back to mock data or plain HTTP in production (`require(isHttpsUrl)` enforced).

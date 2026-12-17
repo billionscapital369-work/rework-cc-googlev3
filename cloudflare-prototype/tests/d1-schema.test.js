@@ -13,7 +13,7 @@ test("D1 migrations apply cleanly, create all 20 tables, and are idempotent on r
     .all();
   const tableNames = tablesRes.results.map((r) => r.name);
 
-  assert.equal(tableNames.length, 25);
+  assert.equal(tableNames.length, 26);
   for (const expected of [
     "platform_admins",
     "users",
@@ -39,7 +39,8 @@ test("D1 migrations apply cleanly, create all 20 tables, and are idempotent on r
     "refresh_tokens",
     "password_reset_tokens",
     "account_claim_tokens",
-    "login_throttling"
+    "login_throttling",
+    "staff_invitations"
   ]) {
     assert.ok(tableNames.includes(expected), `Missing table ${expected}`);
   }
@@ -47,7 +48,7 @@ test("D1 migrations apply cleanly, create all 20 tables, and are idempotent on r
   const migrations = await d1.prepare("SELECT version FROM schema_migrations ORDER BY version").all();
   assert.deepEqual(
     migrations.results.map((m) => m.version),
-    ["0001", "0002", "0003"]
+    ["0001", "0002", "0003", "0004"]
   );
 });
 

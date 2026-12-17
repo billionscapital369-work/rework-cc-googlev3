@@ -4,6 +4,7 @@
  * or Master Licence configuration are missing or contain placeholders,
  * or whenever forbidden local/demo fallback flags are enabled.
  */
+import { assertSecureJwtSecret } from "./auth/token-manager.js";
 
 export class ConfigError extends Error {
   constructor(message, details = {}) {
@@ -65,6 +66,30 @@ function isValidHttpsUrl(value, { allowLocalhost = false } = {}) {
   }
 }
 
+export function parseAllowedOrigins(allowedOriginsRaw, { allowLocalhost = false } = {}) {
+  if (isPlaceholder(allowedOriginsRaw)) {
+    throw new ConfigError("ALLOWED_ORIGINS is missing or placeholder.", {
+      code: "CONFIG_MISSING_REQUIRED",
+      missingKeys: ["ALLOWED_ORIGINS"]
+    });
+  }
+  const origins = String(allowedOriginsRaw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (
+    origins.length === 0 ||
+    origins.includes("*") ||
+    origins.some((origin) => !isValidHttpsUrl(origin, { allowLocalhost }))
+  ) {
+    throw new ConfigError("ALLOWED_ORIGINS must be a comma-separated list of explicit HTTPS origins (no *).", {
+      code: "CONFIG_INVALID_VALUE",
+      invalidKeys: ["ALLOWED_ORIGINS"]
+    });
+  }
+  return origins;
+}
+
 /**
  * Validates runtime environment bindings and secrets.
  * Never returns a default/demo fallback. Throws ConfigError on any violation.
@@ -74,7 +99,7 @@ function isValidHttpsUrl(value, { allowLocalhost = false } = {}) {
  */
 export function validateCloudflareConfig(env, options = {}) {
   const mode = options.mode || "full";
-  const allowLocalhostOrigin = options.allowLocalhostOrigin === true;
+  const allowLocalhostOrigin = options.allowLocalhostOrigin === true || isTruthyFlag(env?.ALLOW_DEV_LOCALHOST_ORIGINS);
 
   if (!env || typeof env !== "object") {
     throw new ConfigError("Cloudflare env object is missing.", {
@@ -112,16 +137,15 @@ export function validateCloudflareConfig(env, options = {}) {
     missingKeys.push("CLINIC_QUEUE_ROOM");
   }
 
-  // Required Master Licence config
+  // Required Master Licence config (matches clinic-api projectId contract)
   if (isPlaceholder(env.MASTER_LICENSE_API_URL)) {
     missingKeys.push("MASTER_LICENSE_API_URL");
   } else if (!isValidHttpsUrl(env.MASTER_LICENSE_API_URL)) {
     invalidKeys.push("MASTER_LICENSE_API_URL");
   }
 
-  // Master licence project/key validation
-  if (isPlaceholder(env.CLINIC_LICENCE_KEY) && isPlaceholder(env.LICENSE_KEY)) {
-    missingKeys.push("CLINIC_LICENCE_KEY");
+  if (isPlaceholder(env.CLINIC_PROJECT_ID)) {
+    missingKeys.push("CLINIC_PROJECT_ID");
   }
 
   // Origin allowlist check
@@ -141,15 +165,23 @@ export function validateCloudflareConfig(env, options = {}) {
     }
   }
 
-  // Full runtime secrets check (for Phase 3+ auth & session verification)
+  // Full runtime secrets check
   if (mode === "full") {
-    if (isPlaceholder(env.SESSION_JWT_SECRET) || String(env.SESSION_JWT_SECRET).trim().length < 32) {
-      if (isPlaceholder(env.SESSION_JWT_SECRET)) missingKeys.push("SESSION_JWT_SECRET");
-      else invalidKeys.push("SESSION_JWT_SECRET");
+    if (isPlaceholder(env.SESSION_JWT_SECRET)) {
+      missingKeys.push("SESSION_JWT_SECRET");
+    } else {
+      try {
+        assertSecureJwtSecret(env.SESSION_JWT_SECRET);
+      } catch {
+        invalidKeys.push("SESSION_JWT_SECRET");
+      }
     }
     if (isPlaceholder(env.TOKEN_PEPPER) || String(env.TOKEN_PEPPER).trim().length < 16) {
       if (isPlaceholder(env.TOKEN_PEPPER)) missingKeys.push("TOKEN_PEPPER");
       else invalidKeys.push("TOKEN_PEPPER");
+    }
+    if (isPlaceholder(env.GOOGLE_CLIENT_ID)) {
+      missingKeys.push("GOOGLE_CLIENT_ID");
     }
   }
 
@@ -168,6 +200,7 @@ export function validateCloudflareConfig(env, options = {}) {
     validated: true,
     mode,
     allowLocalFallback: false,
+    clinicProjectId: String(env.CLINIC_PROJECT_ID).trim(),
     masterLicenseApiUrl: String(env.MASTER_LICENSE_API_URL).trim(),
     allowedOrigins: String(env.ALLOWED_ORIGINS)
       .split(",")

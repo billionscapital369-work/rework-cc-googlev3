@@ -1,65 +1,29 @@
 # Google OIDC Identity Verification & Account Claiming
 
 ## 1. Overview
-During the transition from Firebase Authentication to sovereign Cloudflare Authentication, existing clinic staff who previously authenticated via Google Sign-In can securely claim their first-party ClinicQueue account using their verified Google identity.
+During migration from Firebase Authentication, existing clinic accounts imported with pending claims can set first-party credentials via `POST /v1/auth/claim-account` after proving ownership of their Google identity via an RS256 Google OIDC ID token.
 
-The implementation is located in `cloudflare-prototype/src/auth/idp-verifier.js` and adheres to zero-trust cryptographic verification rules.
+The production verifier lives in `cloudflare-prototype/src/auth/idp-verifier.js` (`verifyProductionGoogleOidcToken`). Test RSA key/token fixtures are isolated strictly inside `cloudflare-prototype/tests/helpers/test-oidc.js`.
 
 ---
 
 ## 2. Cryptographic Verification Pipeline
 
-```
-Client Google ID Token
-       │
-       ▼
-1. Split JWT (header.payload.signature)
-       │
-       ▼
-2. Verify Header `alg === 'RS256'` & Extract `kid`
-       │
-       ▼
-3. Retrieve Google Public Key from JWKS
-   (https://www.googleapis.com/oauth2/v3/certs)
-   [Cached 1 hour in memory; dynamic refresh on unknown kid]
-       │
-       ▼
-4. Web Crypto RSASSA-PKCS1-v1_5 Signature Verification
-       │
-       ▼
-5. Strict Payload Claims Validation:
-   - `iss` ∈ {'https://accounts.google.com', 'accounts.google.com'}
-   - `aud` === `GOOGLE_CLIENT_ID` (from server environment)
-   - `exp` > currentTime (Clock skew tolerance: 0s)
-   - `email_verified` === true (Boolean check on parsed payload)
-       │
-       ▼
-6. Match Verified Claims to Target Account:
-   - `sub` (Google UID) === `target_uid` OR matches migrated Firebase mapping
-   - `email` (case-insensitive) === `target_email`
-       │
-       ▼
-7. Atomic D1 Transition to ACTIVE first-party password credentials
-```
+1. **Structural & Header Check**: Ensures compact 3-part JWS with `alg === "RS256"` and non-empty `kid`.
+2. **Official Google JWKS Fetch**: Retrieves public RSA keys exclusively from `https://www.googleapis.com/oauth2/v3/certs` (`UNTRUSTED_JWKS_URL` on any other URL). Cached up to 1 hour in memory and automatically refreshed once when encountering an uncached `kid`.
+3. **RS256 Web Crypto Signature Check**: Imports JWK (`RSASSA-PKCS1-v1_5`, `SHA-256`) and verifies signature bytes using Web Crypto.
+4. **Strict Claims Check**:
+   - `iss` in `{"https://accounts.google.com", "accounts.google.com"}`
+   - `aud === env.GOOGLE_CLIENT_ID` (server-configured OAuth Client ID)
+   - `exp > now`, `nbf <= now`, reasonable `iat`
+   - `email_verified === true` (strict boolean equality)
+   - Non-empty `sub` and `email`
+5. **Claim Binding & Duplicate Prevention**:
+   - Claim tokens are single-use, hashed with SHA-256, expire, and require both `sub` and normalized `email` to match the claim target.
+   - `auth_users.email` has a `UNIQUE` constraint and `claimAccount` runs inside an atomic rollback-safe transition preventing duplicate active accounts or partial claim states.
 
 ---
 
-## 3. Strict Security Defenses
+## 3. Caller Override Prohibition
 
-### 3.1 Prohibition of Client-Supplied Booleans
-Client requests containing flags such as `isVerified: true` or `verifiedIdentityProof: true` are completely ignored and stripped. Only genuine cryptographically verified assertions from Google's signing keys can satisfy the server identity requirement.
-
-### 3.2 Dynamic JWKS Key Rotation
-Google rotates its RSA public keys on an unannounced schedule. The verifier:
-1. Maintains an in-memory cache of keys (`cachedJwks`) for 1 hour.
-2. If a token presents an unknown `kid`, the cache is invalidated and the latest keys are immediately fetched from Google.
-3. If the `kid` still does not exist, the token is rejected with `UNKNOWN_TOKEN_KID`.
-
-### 3.3 Target Identity Divergence Rejection
-Even if a token is signed by Google, the claim will fail closed if:
-- The token's verified `email` does not match the claim's registered target email.
-- The token's verified `sub` does not match the account's existing user identifier.
-- The claim token has expired or has already been consumed (`used = 1`).
-
-### 3.4 Administrative Authorization Guard
-Account claim invitations can only be initiated by verified clinic administrators. The `verifyAdminAuthorization` guard ensures that the caller's JWT access token carries the `ADMIN` role before issuing an account claim ticket.
+Production HTTP handlers reject any request payload supplying `testJwks`, `expectedGoogleClientId`, `jwksUrl`, or `issuer` with HTTP `403` (`FORBIDDEN_CALLER_IDP_OVERRIDE`). Verification mode, trusted JWKS endpoint, issuer list, and expected audience are strictly server-controlled.

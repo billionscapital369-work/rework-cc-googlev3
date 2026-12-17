@@ -3,23 +3,33 @@
  *
  * Unified edge entry point providing:
  *   - Export of ClinicQueueRoom Durable Object class
- *   - First-party authentication & JWT session management (PBKDF2-SHA256, token rotation, OIDC account claims)
- *   - Master Licence verification against clinicqueue-license-api
- *   - D1 SQLite directory & appointment queries
+ *   - First-party authentication & JWT session management (PBKDF2-SHA256, token rotation, OIDC account claims, staff invitations)
+ *   - Master Licence verification against clinicqueue-license-api ({ projectId } contract)
+ *   - D1 SQLite directory & appointment queries with tenant/clinic membership checks
  *   - Durable Object routing for live queue manipulation (online/walk-in booking, reassignments, call-next)
- *   - Hibernated WebSocket upgrade routing for real-time queue synchronization
- *   - Strict CORS, PII-scrubbed public responses, and zero demo/mock fallback
+ *   - Authenticated hibernated WebSocket upgrade routing for real-time queue synchronization
+ *   - Strict fail-closed CORS, PII-scrubbed public responses, and zero default secrets or demo/mock fallback
  */
 
 import { ClinicQueueRoom } from "./clinic-queue-room.js";
 import { AuthService } from "./auth/auth-service.js";
-import { verifyAccessToken } from "./auth/token-manager.js";
+import { assertSecureJwtSecret, verifyAccessToken } from "./auth/token-manager.js";
 import { closeDailyRegister } from "./d1-outbox-consumer.js";
+import { parseAllowedOrigins } from "./config-guard.js";
+import { fetchAndVerifyMasterLicense } from "./license-client.js";
 
 export { ClinicQueueRoom };
 
+const MASTER_LICENSE_CACHE_TTL_MS = 5_000;
+let cachedMasterLicenseKey = "";
 let cachedMasterLicense = null;
 let cachedMasterLicenseUntil = 0;
+
+export function resetMasterLicenseCacheForTest() {
+  cachedMasterLicenseKey = "";
+  cachedMasterLicense = null;
+  cachedMasterLicenseUntil = 0;
+}
 
 function json(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -33,96 +43,197 @@ function json(body, status = 200, headers = {}) {
   });
 }
 
-function getCorsHeaders(request, env) {
-  const origin = request.headers.get("Origin") || "";
-  const allowedConfig = env.ALLOWED_ORIGINS || "";
-  const allowedList = allowedConfig
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+function resolveCors(request, env) {
+  const origin = request.headers.get("Origin");
+  const baseHeaders = {
+    Vary: "Origin",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Max-Age": "86400"
+  };
 
-  let allowOrigin = allowedList[0] || "*";
-  if (allowedList.includes(origin)) {
-    allowOrigin = origin;
-  } else if (allowedList.length === 0 || allowedList.includes("*")) {
-    allowOrigin = origin || "*";
+  if (!origin) {
+    return { allowed: true, headers: baseHeaders };
+  }
+
+  let allowedOrigins = [];
+  try {
+    allowedOrigins = parseAllowedOrigins(env?.ALLOWED_ORIGINS, {
+      allowLocalhost: env?.ALLOW_DEV_LOCALHOST_ORIGINS === "true"
+    });
+  } catch {
+    return { allowed: false, headers: baseHeaders };
+  }
+
+  if (!allowedOrigins.includes(origin)) {
+    return { allowed: false, headers: baseHeaders };
   }
 
   return {
-    "Access-Control-Allow-Origin": allowOrigin,
-    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Requested-With, X-Role, Upgrade",
-    "Access-Control-Max-Age": "86400"
+    allowed: true,
+    headers: {
+      ...baseHeaders,
+      "Access-Control-Allow-Origin": origin
+    }
   };
 }
 
 async function verifyMasterLicense(env, { bypassCache = false } = {}) {
-  const apiUrl = env.MASTER_LICENSE_API_URL || "https://clinicqueue-license-api.billionscapital369.workers.dev";
   const now = Date.now();
+  const usingCustomFetch = typeof env?.__TEST_FETCH_IMPL === "function";
+  const cacheKey = `${env?.CLINIC_PROJECT_ID || ""}|${env?.MASTER_LICENSE_API_URL || ""}`;
 
-  if (!bypassCache && cachedMasterLicense && cachedMasterLicenseUntil > now) {
+  if (
+    !bypassCache &&
+    !usingCustomFetch &&
+    cachedMasterLicense &&
+    cachedMasterLicenseKey === cacheKey &&
+    cachedMasterLicenseUntil > now
+  ) {
     return cachedMasterLicense;
-  }
-
-  const licenseKey = env.CLINIC_LICENCE_KEY || env.LICENSE_KEY || "";
-  if (!licenseKey) {
-    // If no key configured in test/prototype, allow bypass if explicitly configured
-    if (env.RUNTIME_MODE === "CLOUDFLARE_PROTOTYPE" && !env.ENFORCE_REMOTE_LICENSE) {
-      cachedMasterLicense = { status: "ACTIVE", licenseType: "PROTOTYPE", expiresAt: null };
-      cachedMasterLicenseUntil = now + 60_000;
-      return cachedMasterLicense;
-    }
-    throw new Error("LICENSE_KEY_MISSING");
   }
 
   try {
-    const res = await fetch(`${apiUrl.replace(/\/+$/, "")}/v1/license/validate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ licenseKey, now })
+    const result = await fetchAndVerifyMasterLicense(env, {
+      fetchImpl: env?.__TEST_FETCH_IMPL || globalThis.fetch,
+      nowMs: now
     });
-    if (!res.ok) {
-      throw new Error(`LICENSE_VERIFICATION_FAILED:${res.status}`);
+    if (!usingCustomFetch) {
+      cachedMasterLicenseKey = cacheKey;
+      cachedMasterLicense = result;
+      cachedMasterLicenseUntil = now + MASTER_LICENSE_CACHE_TTL_MS;
     }
-    const data = await res.json();
-    if (data.status !== "ACTIVE") {
-      throw new Error(`LICENSE_${data.status || "INVALID"}`);
-    }
-    cachedMasterLicense = {
-      status: data.status,
-      licenseType: data.licenseType || "STANDARD",
-      expiresAt: data.expiresAt || null
-    };
-    cachedMasterLicenseUntil = now + 15_000;
-    return cachedMasterLicense;
+    return result;
   } catch (err) {
+    cachedMasterLicenseKey = "";
     cachedMasterLicense = null;
     cachedMasterLicenseUntil = 0;
     throw err;
   }
 }
 
+function requireJwtSecret(env) {
+  return assertSecureJwtSecret(env?.SESSION_JWT_SECRET);
+}
+
 function initAuthService(env) {
-  const jwtSecret = env.SESSION_JWT_SECRET || "default_super_secure_prototype_jwt_secret_32_bytes_min";
-  return new AuthService(env.DB, jwtSecret);
+  const jwtSecret = requireJwtSecret(env);
+  return new AuthService(env.DB, jwtSecret, {
+    googleClientId: env?.GOOGLE_CLIENT_ID || "",
+    idpVerifier: env?.__TEST_IDP_VERIFIER || null
+  });
+}
+
+function extractClientIp(request, env) {
+  const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (cfIp) return cfIp;
+  return (env?.__TEST_CLIENT_IP || "127.0.0.1").trim();
+}
+
+function extractBearerToken(request) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const headerMatch = /^Bearer\s+([A-Za-z0-9._~-]+)$/i.exec(authHeader.trim());
+  if (headerMatch) {
+    return { token: headerMatch[1], matchedSubprotocol: null };
+  }
+
+  const wsProtocolHeader = request.headers.get("Sec-WebSocket-Protocol") || "";
+  if (wsProtocolHeader) {
+    const parts = wsProtocolHeader
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (part.startsWith("bearer.") && part.length > "bearer.".length) {
+        return {
+          token: part.slice("bearer.".length),
+          matchedSubprotocol: part
+        };
+      }
+    }
+  }
+
+  return { token: null, matchedSubprotocol: null };
 }
 
 async function authenticateRequest(request, env) {
-  const authHeader = request.headers.get("Authorization") || "";
-  const match = /^Bearer\s+([A-Za-z0-9._~-]+)$/i.exec(authHeader);
-  if (!match) {
+  const { token } = extractBearerToken(request);
+  if (!token) {
     throw new Error("UNAUTHENTICATED");
   }
-  const jwtSecret = env.SESSION_JWT_SECRET || "default_super_secure_prototype_jwt_secret_32_bytes_min";
-  return verifyAccessToken(match[1], jwtSecret);
+  const jwtSecret = requireJwtSecret(env);
+  return verifyAccessToken(token, jwtSecret);
+}
+
+async function getClinicMembership(db, clinicId, uid) {
+  const clinic = await db
+    .prepare("SELECT id, owner_uid, active FROM clinics WHERE id = ?")
+    .bind(clinicId)
+    .first();
+  if (!clinic) {
+    return { clinicExists: false, isMember: false, isOwner: false, isReceptionist: false, isDoctor: false, isStaff: false, clinicRole: null };
+  }
+
+  const isOwnerCol = clinic.owner_uid === uid;
+  const membership = await db
+    .prepare(
+      "SELECT is_owner, is_staff, is_doctor, is_receptionist, active FROM clinic_memberships WHERE clinic_id = ? AND uid = ?"
+    )
+    .bind(clinicId, uid)
+    .first();
+
+  const doctorRow = await db
+    .prepare("SELECT doctor_id FROM doctors WHERE clinic_id = ? AND uid = ? AND active = 1 AND is_removed = 0 LIMIT 1")
+    .bind(clinicId, uid)
+    .first();
+
+  const memActive = membership && membership.active === 1;
+  const isOwner = isOwnerCol || (memActive && membership.is_owner === 1);
+  const isReceptionist = Boolean(memActive && membership.is_receptionist === 1);
+  const isDoctor = Boolean((memActive && membership.is_doctor === 1) || doctorRow);
+  const isStaff = Boolean(isOwner || isReceptionist || isDoctor || (memActive && membership.is_staff === 1));
+
+  let clinicRole = null;
+  if (isOwner) clinicRole = "OWNER";
+  else if (isReceptionist) clinicRole = "RECEPTIONIST";
+  else if (isDoctor) clinicRole = "DOCTOR";
+  else if (isStaff) clinicRole = "STAFF";
+
+  return {
+    clinicExists: true,
+    clinicActive: clinic.active === 1,
+    isMember: isStaff,
+    isOwner,
+    isReceptionist,
+    isDoctor,
+    isStaff,
+    clinicRole
+  };
 }
 
 const validId = (val) => typeof val === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(val);
 const validDate = (val) => typeof val === "string" && /^20\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(val);
 
+async function parseJsonBody(request) {
+  try {
+    const data = await request.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("INVALID_JSON_BODY");
+    }
+    return data;
+  } catch {
+    throw new Error("INVALID_JSON_BODY");
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
-    const cors = getCorsHeaders(request, env);
+    const corsResult = resolveCors(request, env);
+    const cors = corsResult.headers;
+
+    if (!corsResult.allowed) {
+      return json({ error: "CORS_DENIED" }, 403, cors);
+    }
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors });
@@ -154,49 +265,106 @@ export default {
         const subpath = path.slice("/v1/auth/".length);
 
         if (subpath === "register" && request.method === "POST") {
-          const body = await request.json();
-          const result = await authService.registerUser(body);
+          const body = await parseJsonBody(request);
+          const result = await authService.registerUser({
+            email: body.email,
+            password: body.password,
+            role: body.role
+          });
           return json(result, 201, cors);
         }
 
         if (subpath === "login" && request.method === "POST") {
-          const body = await request.json();
-          const ip = request.headers.get("CF-Connecting-IP") || "127.0.0.1";
-          const userAgent = request.headers.get("User-Agent") || "";
-          const result = await authService.login({ ...body, ip, userAgent });
+          const body = await parseJsonBody(request);
+          const clientIp = extractClientIp(request, env);
+          const result = await authService.login({
+            email: body.email,
+            password: body.password,
+            clientIp
+          });
           return json(result, 200, cors);
         }
 
         if (subpath === "refresh" && request.method === "POST") {
-          const body = await request.json();
-          const ip = request.headers.get("CF-Connecting-IP") || "127.0.0.1";
-          const userAgent = request.headers.get("User-Agent") || "";
-          const result = await authService.refreshTokens({ ...body, ip, userAgent });
+          const body = await parseJsonBody(request);
+          const result = await authService.refreshSession(body.refreshToken);
           return json(result, 200, cors);
         }
 
         if (subpath === "logout" && request.method === "POST") {
           const body = await request.json().catch(() => ({}));
-          const result = await authService.logout(body);
+          const result = await authService.logout(body?.refreshToken || "");
           return json(result, 200, cors);
         }
 
         if (subpath === "request-password-reset" && request.method === "POST") {
-          const body = await request.json();
-          const ip = request.headers.get("CF-Connecting-IP") || "127.0.0.1";
-          const result = await authService.requestPasswordReset({ ...body, ip });
+          const body = await parseJsonBody(request);
+          const result = await authService.requestPasswordReset(body.email);
           return json(result, 200, cors);
         }
 
         if (subpath === "reset-password" && request.method === "POST") {
-          const body = await request.json();
-          const result = await authService.resetPassword(body);
+          const body = await parseJsonBody(request);
+          const result = await authService.resetPassword(body.resetToken, body.newPassword);
           return json(result, 200, cors);
         }
 
         if (subpath === "claim-account" && request.method === "POST") {
-          const body = await request.json();
-          const result = await authService.claimAccount(body);
+          const body = await parseJsonBody(request);
+          if ("testJwks" in body || "expectedGoogleClientId" in body || "jwksUrl" in body || "issuer" in body) {
+            return json({ error: "FORBIDDEN_CALLER_IDP_OVERRIDE" }, 403, cors);
+          }
+          const result = await authService.claimAccount({
+            rawCompoundClaimToken: body.rawCompoundClaimToken || body.claimToken || body.token,
+            newPassword: body.newPassword,
+            verifiedIdentityProofToken: body.verifiedIdentityProofToken || body.idToken
+          });
+          return json(result, 200, cors);
+        }
+
+        if (subpath === "invitations" && request.method === "POST") {
+          const identity = await authenticateRequest(request, env);
+          const body = await parseJsonBody(request);
+          const result = await authService.createStaffInvitation({
+            actorIdentity: identity,
+            clinicId: body.clinicId,
+            targetEmail: body.targetEmail,
+            role: body.role,
+            targetUid: body.targetUid,
+            expiresInHours: body.expiresInHours
+          });
+          return json(result, 201, cors);
+        }
+
+        if (subpath === "invitations/accept" && request.method === "POST") {
+          const identity = await authenticateRequest(request, env);
+          const body = await parseJsonBody(request);
+          const result = await authService.acceptStaffInvitation({
+            actorIdentity: identity,
+            inviteToken: body.inviteToken || body.token
+          });
+          if (env.CLINIC_QUEUE_ROOM && result.clinicId) {
+            try {
+              const id = env.CLINIC_QUEUE_ROOM.idFromName(result.clinicId);
+              const room = env.CLINIC_QUEUE_ROOM.get(id);
+              await room.fetch(
+                new Request("https://internal/sync-membership", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    uid: result.uid,
+                    isOwner: false,
+                    isStaff: true,
+                    isDoctor: result.role === "DOCTOR",
+                    isReceptionist: result.role === "RECEPTIONIST",
+                    active: true
+                  })
+                })
+              );
+            } catch {
+              // D1 is already updated authoritatively; cold DO hydration loads clinic_memberships
+            }
+          }
           return json(result, 200, cors);
         }
 
@@ -207,10 +375,38 @@ export default {
           )
             .bind(identity.uid)
             .first();
+
+          const membership = await env.DB.prepare(
+            "SELECT clinic_id, is_owner, is_receptionist, is_doctor FROM clinic_memberships WHERE uid = ? AND active = 1 LIMIT 1"
+          )
+            .bind(identity.uid)
+            .first();
+
           if (!user) {
-            return json({ user: { uid: identity.uid, email: identity.email, role: identity.role || "PATIENT" } }, 200, cors);
+            return json(
+              {
+                user: {
+                  uid: identity.uid,
+                  email: identity.email,
+                  role: identity.role || "PATIENT",
+                  clinicId: membership?.clinic_id || null
+                }
+              },
+              200,
+              cors
+            );
           }
-          return json({ user }, 200, cors);
+
+          return json(
+            {
+              user: {
+                ...user,
+                clinicId: membership?.clinic_id || null
+              }
+            },
+            200,
+            cors
+          );
         }
 
         return json({ error: "AUTH_ROUTE_NOT_FOUND" }, 404, cors);
@@ -224,7 +420,7 @@ export default {
         return json(status, 200, cors);
       }
 
-      // Check Master License for all clinic operations
+      // Check Master Licence before all clinic/queue operations
       await verifyMasterLicense(env);
 
       // -------------------------------------------------------------
@@ -265,10 +461,12 @@ export default {
       if (clinicDoctorAvailMatch && request.method === "GET") {
         const [, clinicId, doctorId, dateKey] = clinicDoctorAvailMatch;
         const [clinicAvail, docAvail] = await Promise.all([
-          env.DB.prepare("SELECT * FROM clinic_availability WHERE clinic_id = ? AND date_key = ?")
+          env.DB.prepare("SELECT * FROM clinic_availability_plans WHERE clinic_id = ? AND date_key = ?")
             .bind(clinicId, dateKey)
             .first(),
-          env.DB.prepare("SELECT * FROM doctor_availability WHERE clinic_id = ? AND doctor_id = ? AND date_key = ?")
+          env.DB.prepare(
+            "SELECT * FROM doctor_availability_plans WHERE clinic_id = ? AND doctor_id = ? AND date_key = ?"
+          )
             .bind(clinicId, doctorId, dateKey)
             .first()
         ]);
@@ -286,8 +484,8 @@ export default {
           .first();
         if (!appt) return json({ error: "APPOINTMENT_NOT_FOUND" }, 404, cors);
 
-        const isStaff = ["OWNER", "DOCTOR", "RECEPTIONIST", "ADMIN"].includes(identity.role);
-        if (!isStaff && appt.booked_by_uid !== identity.uid) {
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.isStaff && appt.booked_by_uid !== identity.uid) {
           return json({ error: "FORBIDDEN" }, 403, cors);
         }
 
@@ -310,26 +508,41 @@ export default {
         const doctorId = url.searchParams.get("doctorId") || "";
         const operatingDate = url.searchParams.get("operatingDate") || "";
         if (!validId(clinicId)) return json({ error: "INVALID_CLINIC" }, 400, cors);
-
-        let role = "PATIENT";
-        try {
-          const identity = await authenticateRequest(request, env);
-          if (["OWNER", "DOCTOR", "RECEPTIONIST", "ADMIN"].includes(identity.role)) {
-            role = identity.role;
-          }
-        } catch {
-          // Unauthenticated or token missing: defaults to PATIENT role (PII-scrubbed)
+        if ((doctorId && !validId(doctorId)) || (operatingDate && !validDate(operatingDate))) {
+          return json({ error: "INVALID_PARAMS" }, 400, cors);
         }
 
+        // Fail closed: require authenticated JWT
+        const identity = await authenticateRequest(request, env);
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.clinicExists) {
+          return json({ error: "CLINIC_NOT_FOUND" }, 404, cors);
+        }
+
+        const claimedRoleHeader = (request.headers.get("X-Role") || "").toUpperCase();
+        if (["OWNER", "DOCTOR", "RECEPTIONIST", "ADMIN"].includes(claimedRoleHeader) && !membership.isStaff) {
+          return json({ error: "FORBIDDEN" }, 403, cors);
+        }
+
+        const authoritativeRole = membership.clinicRole || "PATIENT";
         const room = getQueueRoom(clinicId);
         const forwardReq = new Request(request.url, {
           method: "GET",
           headers: {
             Upgrade: "websocket",
-            "X-Role": role
+            "X-Verified-Uid": identity.uid,
+            "X-Verified-Role": authoritativeRole,
+            "X-Verified-Token-Exp": String(identity.exp)
           }
         });
-        return room.fetch(forwardReq);
+        const wsResponse = await room.fetch(forwardReq);
+        const { matchedSubprotocol } = extractBearerToken(request);
+        if (matchedSubprotocol && wsResponse.status === 101 && !wsResponse.headers.get("Sec-WebSocket-Protocol")) {
+          const headers = new Headers(wsResponse.headers);
+          headers.set("Sec-WebSocket-Protocol", matchedSubprotocol);
+          return new Response(null, { status: 101, webSocket: wsResponse.webSocket, headers });
+        }
+        return wsResponse;
       }
 
       // Snapshot: GET /v1/queue/live?clinicId=...&doctorId=...&operatingDate=...
@@ -337,7 +550,7 @@ export default {
         const clinicId = url.searchParams.get("clinicId");
         const doctorId = url.searchParams.get("doctorId") || "";
         const operatingDate = url.searchParams.get("operatingDate") || "";
-        if (!validId(clinicId) || !validDate(operatingDate)) {
+        if (!validId(clinicId) || !validDate(operatingDate) || (doctorId && !validId(doctorId))) {
           return json({ error: "INVALID_PARAMS" }, 400, cors);
         }
         const room = getQueueRoom(clinicId);
@@ -345,16 +558,17 @@ export default {
           const snapshot = await room.getDoctorQueueSnapshot(operatingDate, doctorId);
           return json({ snapshot }, 200, cors);
         }
-        const res = await room.fetch(
-          new Request(`https://internal/snapshot?operatingDate=${encodeURIComponent(operatingDate)}&doctorId=${encodeURIComponent(doctorId)}`)
+        return room.fetch(
+          new Request(
+            `https://internal/snapshot?operatingDate=${encodeURIComponent(operatingDate)}&doctorId=${encodeURIComponent(doctorId)}`
+          )
         );
-        return res;
       }
 
       // Online Booking: POST /v1/bookings/online
       if (path === "/v1/bookings/online" && request.method === "POST") {
         const identity = await authenticateRequest(request, env);
-        const body = await request.json();
+        const body = await parseJsonBody(request);
         const clinicId = body.clinicId;
         if (!validId(clinicId)) return json({ error: "INVALID_CLINIC" }, 400, cors);
 
@@ -363,80 +577,94 @@ export default {
           const result = await room.bookOnline(identity, body);
           return json({ booking: result }, 201, cors);
         }
-        const res = await room.fetch(
+        return room.fetch(
           new Request("https://internal/book-online", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ identity, input: body })
           })
         );
-        return res;
       }
 
       // Walk-in Booking: POST /v1/bookings/walk-in
       if (path === "/v1/bookings/walk-in" && request.method === "POST") {
         const identity = await authenticateRequest(request, env);
-        const body = await request.json();
+        const body = await parseJsonBody(request);
         const clinicId = body.clinicId;
         if (!validId(clinicId)) return json({ error: "INVALID_CLINIC" }, 400, cors);
+
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.clinicExists) return json({ error: "CLINIC_NOT_FOUND" }, 404, cors);
+        if (!membership.isOwner && !membership.isReceptionist) {
+          return json({ error: "FORBIDDEN" }, 403, cors);
+        }
 
         const room = getQueueRoom(clinicId);
         if (typeof room.bookWalkIn === "function") {
           const result = await room.bookWalkIn(identity, body);
           return json({ booking: result }, 201, cors);
         }
-        const res = await room.fetch(
+        return room.fetch(
           new Request("https://internal/book-walk-in", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ identity, input: body })
           })
         );
-        return res;
       }
 
       // Reassign Appointment: POST /v1/appointments/reassign
       if (path === "/v1/appointments/reassign" && request.method === "POST") {
         const identity = await authenticateRequest(request, env);
-        const body = await request.json();
+        const body = await parseJsonBody(request);
         const clinicId = body.clinicId;
         if (!validId(clinicId)) return json({ error: "INVALID_CLINIC" }, 400, cors);
+
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.clinicExists) return json({ error: "CLINIC_NOT_FOUND" }, 404, cors);
+        if (!membership.isOwner && !membership.isReceptionist) {
+          return json({ error: "FORBIDDEN" }, 403, cors);
+        }
 
         const room = getQueueRoom(clinicId);
         if (typeof room.reassignAppointment === "function") {
           const result = await room.reassignAppointment(identity, clinicId, body);
           return json({ reassignment: result }, 200, cors);
         }
-        const res = await room.fetch(
+        return room.fetch(
           new Request("https://internal/reassign", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ identity, clinicId, input: body })
           })
         );
-        return res;
       }
 
       // Call Next Patient: POST /v1/queue/call-next
       if (path === "/v1/queue/call-next" && request.method === "POST") {
         const identity = await authenticateRequest(request, env);
-        const body = await request.json();
+        const body = await parseJsonBody(request);
         const clinicId = body.clinicId;
         if (!validId(clinicId)) return json({ error: "INVALID_CLINIC" }, 400, cors);
+
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.clinicExists) return json({ error: "CLINIC_NOT_FOUND" }, 404, cors);
+        if (!membership.isOwner && !membership.isReceptionist && !membership.isDoctor) {
+          return json({ error: "FORBIDDEN" }, 403, cors);
+        }
 
         const room = getQueueRoom(clinicId);
         if (typeof room.callNextPatient === "function") {
           const result = await room.callNextPatient(identity, body);
           return json({ called: result }, 200, cors);
         }
-        const res = await room.fetch(
+        return room.fetch(
           new Request("https://internal/call-next", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ identity, ...body })
           })
         );
-        return res;
       }
 
       // -------------------------------------------------------------
@@ -444,10 +672,16 @@ export default {
       // -------------------------------------------------------------
       if (path === "/v1/daily-close" && request.method === "POST") {
         const identity = await authenticateRequest(request, env);
-        const body = await request.json();
+        const body = await parseJsonBody(request);
         const { clinicId, operatingDate } = body;
         if (!validId(clinicId) || !validDate(operatingDate)) {
           return json({ error: "INVALID_PARAMS" }, 400, cors);
+        }
+
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.clinicExists) return json({ error: "CLINIC_NOT_FOUND" }, 404, cors);
+        if (!membership.isOwner && !membership.isReceptionist) {
+          return json({ error: "FORBIDDEN" }, 403, cors);
         }
 
         const room = getQueueRoom(clinicId);
@@ -455,7 +689,7 @@ export default {
           clinicId,
           operatingDate,
           actorUid: identity.uid,
-          actorRole: identity.role || "RECEPTIONIST"
+          actorRole: membership.clinicRole || "RECEPTIONIST"
         });
         return json(result, 200, cors);
       }
@@ -466,6 +700,12 @@ export default {
         const operatingDate = url.searchParams.get("operatingDate");
         if (!validId(clinicId) || !validDate(operatingDate)) {
           return json({ error: "INVALID_PARAMS" }, 400, cors);
+        }
+
+        const membership = await getClinicMembership(env.DB, clinicId, identity.uid);
+        if (!membership.clinicExists) return json({ error: "CLINIC_NOT_FOUND" }, 404, cors);
+        if (!membership.isStaff) {
+          return json({ error: "FORBIDDEN" }, 403, cors);
         }
 
         const report = await env.DB.prepare(
@@ -489,11 +729,63 @@ export default {
     } catch (err) {
       const code = err?.message || "INTERNAL_ERROR";
       const status =
-        ["UNAUTHENTICATED", "TOKEN_EXPIRED"].includes(code) ? 401 :
-        ["FORBIDDEN", "LICENSE_KEY_MISSING", "LICENSE_EXPIRED", "LICENSE_PAUSED", "LICENSE_NOT_FOUND"].includes(code) ? 403 :
-        ["CLINIC_NOT_FOUND", "APPOINTMENT_NOT_FOUND", "NOT_FOUND"].includes(code) ? 404 :
-        ["INVALID_CLINIC", "INVALID_PARAMS", "INVALID_DATE"].includes(code) ? 400 :
-        ["DAILY_CAPACITY_FULL", "OUTBOX_PENDING_FOR_DAILY_CLOSE", "DOCTOR_ALREADY_IN_CONSULTATION"].includes(code) ? 409 : 500;
+        [
+          "UNAUTHENTICATED",
+          "TOKEN_EXPIRED",
+          "INVALID_CREDENTIALS",
+          "INVALID_TOKEN",
+          "INVALID_TOKEN_SIGNATURE",
+          "INVALID_TOKEN_FORMAT",
+          "INVALID_TOKEN_HEADER",
+          "INVALID_TOKEN_PAYLOAD",
+          "INVALID_TOKEN_CLAIMS",
+          "INVALID_TOKEN_ISSUER",
+          "INVALID_TOKEN_AUDIENCE",
+          "TOKEN_MISSING_EXPIRATION",
+          "UNSUPPORTED_JWT_ALGORITHM",
+          "REFRESH_TOKEN_REUSE_DETECTED",
+          "REFRESH_TOKEN_EXPIRED"
+        ].includes(code) ? 401 :
+        [
+          "FORBIDDEN",
+          "FORBIDDEN_ROLE_ASSIGNMENT",
+          "FORBIDDEN_NOT_ADMIN",
+          "FORBIDDEN_NOT_CLINIC_ADMIN",
+          "FORBIDDEN_CALLER_IDP_OVERRIDE",
+          "INVITATION_IDENTITY_MISMATCH",
+          "ACCOUNT_DISABLED",
+          "ACCOUNT_NOT_CLAIMED",
+          "LICENSE_EXPIRED",
+          "LICENSE_PAUSED",
+          "LICENSE_NOT_FOUND",
+          "LICENSE_INVALID",
+          "WRONG_PROJECT",
+          "INVALID_PROJECT_ID",
+          "CLINIC_PROJECT_ID_MISSING",
+          "IDENTITY_PROOF_VERIFICATION_FAILED",
+          "MANDATORY_ACCOUNT_IDENTITY_MISMATCH"
+        ].includes(code) ? 403 :
+        ["CLINIC_NOT_FOUND", "APPOINTMENT_NOT_FOUND", "NOT_FOUND", "INVITATION_NOT_FOUND"].includes(code) ? 404 :
+        [
+          "INVALID_CLINIC",
+          "INVALID_PARAMS",
+          "INVALID_DATE",
+          "INVALID_JSON_BODY",
+          "INVALID_INPUT",
+          "INVALID_EMAIL",
+          "WEAK_PASSWORD",
+          "INVALID_ROLE",
+          "INVALID_INVITE_ROLE",
+          "MISSING_REQUIRED_FIELDS",
+          "INVALID_OR_EXPIRED_RESET_TOKEN",
+          "INVALID_OR_EXPIRED_CLAIM_TOKEN",
+          "INVALID_OR_EXPIRED_INVITATION"
+        ].includes(code) ? 400 :
+        ["EMAIL_ALREADY_REGISTERED", "DUPLICATE_ACCOUNT_CONFLICT", "DAILY_CAPACITY_FULL", "OUTBOX_PENDING_FOR_DAILY_CLOSE", "DOCTOR_ALREADY_IN_CONSULTATION"].includes(code) ? 409 :
+        code === "TOO_MANY_REQUESTS" ? 429 :
+        code === "LICENSE_SERVICE_UNAVAILABLE" ? 503 :
+        code === "SECURE_JWT_SECRET_REQUIRED" ? 500 :
+        500;
 
       return json({ error: code }, status, cors);
     }

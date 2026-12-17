@@ -1,12 +1,16 @@
 import { webcrypto } from "node:crypto";
 
 const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+const OFFICIAL_GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const JWKS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 let cachedJwks = null;
 let cacheFetchedAt = 0;
 
-async function fetchGoogleJwks(jwksUrl = "https://www.googleapis.com/oauth2/v3/certs", { fetchImpl = globalThis.fetch } = {}) {
+async function fetchGoogleJwks(jwksUrl = OFFICIAL_GOOGLE_JWKS_URL, { fetchImpl = globalThis.fetch } = {}) {
+  if (jwksUrl !== OFFICIAL_GOOGLE_JWKS_URL) {
+    throw new Error("UNTRUSTED_JWKS_URL");
+  }
   const now = Date.now();
   if (cachedJwks && now - cacheFetchedAt < JWKS_CACHE_TTL_MS) {
     return cachedJwks;
@@ -30,60 +34,19 @@ export function resetJwksCacheForTest() {
 }
 
 /**
- * Creates an RS256 signed test token and matching JWK public/private key pair
- * for isolated testing without requiring live external network calls to Google.
+ * Verifies a Google OIDC ID token using RS256 against Google's official JWKS endpoint.
+ * Internal test hooks (`testJwks` / `fetchImpl`) are accepted ONLY when provided directly
+ * in server/test code—never from HTTP request payloads.
  */
-export async function createTestRs256IdToken(payload, { kid = "test-kid-1", issuer = "https://accounts.google.com", audience = "clinicqueue-auth-client-id.apps.googleusercontent.com" } = {}) {
-  const { publicKey, privateKey } = await webcrypto.subtle.generateKey(
-    {
-      name: "RSASSA-PKCS1-v1_5",
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: "SHA-256"
-    },
-    true,
-    ["sign", "verify"]
-  );
-
-  const exportedPub = await webcrypto.subtle.exportKey("jwk", publicKey);
-  const jwk = { ...exportedPub, kid, use: "sig", alg: "RS256" };
-
-  const header = { alg: "RS256", typ: "JWT", kid };
-  const now = Math.floor(Date.now() / 1000);
-  const body = {
-    iss: issuer,
-    aud: audience,
-    iat: now,
-    exp: now + 3600,
-    email_verified: true,
-    ...payload
-  };
-
-  const encodedHeader = base64UrlEncode(JSON.stringify(header));
-  const encodedPayload = base64UrlEncode(JSON.stringify(body));
-  const signingInput = `${encodedHeader}.${encodedPayload}`;
-
-  const encoder = new TextEncoder();
-  const signature = await webcrypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
-    privateKey,
-    encoder.encode(signingInput)
-  );
-
-  const encodedSignature = base64UrlEncodeBytes(new Uint8Array(signature));
-  const idToken = `${signingInput}.${encodedSignature}`;
-
-  const testJwks = { keys: [jwk] };
-  return { idToken, testJwks };
-}
-
-/**
- * Verifies a genuine Google OIDC ID token using RS256 and public keys from Google's JWKS endpoint or test JWKS.
- */
-export async function verifyGoogleOidcToken(idToken, { expectedClientId, jwksUrl = "https://www.googleapis.com/oauth2/v3/certs", fetchImpl = globalThis.fetch, testJwks = null } = {}) {
-  if (!expectedClientId || typeof expectedClientId !== "string") {
+export async function verifyGoogleOidcToken(
+  idToken,
+  { expectedClientId, jwksUrl = OFFICIAL_GOOGLE_JWKS_URL, fetchImpl = globalThis.fetch, testJwks = null } = {}
+) {
+  if (!expectedClientId || typeof expectedClientId !== "string" || !expectedClientId.trim()) {
     throw new Error("SECURE_GOOGLE_CLIENT_ID_REQUIRED");
   }
+  const cleanClientId = expectedClientId.trim();
+
   if (!idToken || typeof idToken !== "string") {
     throw new Error("INVALID_ID_TOKEN");
   }
@@ -102,25 +65,25 @@ export async function verifyGoogleOidcToken(idToken, { expectedClientId, jwksUrl
     throw new Error("INVALID_ID_TOKEN_HEADER");
   }
 
-  if (header.alg !== "RS256") {
+  if (header?.alg !== "RS256") {
     throw new Error("UNSUPPORTED_TOKEN_ALGORITHM");
   }
 
   const kid = header.kid;
-  if (!kid) {
+  if (!kid || typeof kid !== "string") {
     throw new Error("MISSING_TOKEN_KID");
   }
 
   let jwks = testJwks || (await fetchGoogleJwks(jwksUrl, { fetchImpl }));
-  let jwk = jwks.keys.find((k) => k.kid === kid);
+  let jwk = Array.isArray(jwks?.keys) ? jwks.keys.find((k) => k.kid === kid && (!k.use || k.use === "sig")) : null;
 
   if (!jwk && !testJwks) {
     cachedJwks = null;
     jwks = await fetchGoogleJwks(jwksUrl, { fetchImpl });
-    jwk = jwks.keys.find((k) => k.kid === kid);
+    jwk = Array.isArray(jwks?.keys) ? jwks.keys.find((k) => k.kid === kid && (!k.use || k.use === "sig")) : null;
   }
 
-  if (!jwk) {
+  if (!jwk || !jwk.n || !jwk.e) {
     throw new Error("UNKNOWN_TOKEN_KID");
   }
 
@@ -161,13 +124,13 @@ export async function verifyGoogleOidcToken(idToken, { expectedClientId, jwksUrl
   }
 
   const now = Math.floor(Date.now() / 1000);
-  if (!payload.exp || typeof payload.exp !== "number" || payload.exp < now) {
+  if (!payload.exp || typeof payload.exp !== "number" || payload.exp <= now) {
     throw new Error("TOKEN_EXPIRED");
   }
-  if (payload.nbf && typeof payload.nbf === "number" && payload.nbf > now) {
+  if (payload.nbf !== undefined && (typeof payload.nbf !== "number" || payload.nbf > now)) {
     throw new Error("TOKEN_NOT_YET_VALID");
   }
-  if (payload.iat && typeof payload.iat === "number" && payload.iat > now + 300) {
+  if (payload.iat !== undefined && (typeof payload.iat !== "number" || payload.iat > now + 300)) {
     throw new Error("INVALID_TOKEN_ISSUED_AT");
   }
 
@@ -175,23 +138,40 @@ export async function verifyGoogleOidcToken(idToken, { expectedClientId, jwksUrl
     throw new Error("INVALID_TOKEN_ISSUER");
   }
 
-  if (payload.aud !== expectedClientId) {
+  if (payload.aud !== cleanClientId) {
     throw new Error("INVALID_TOKEN_AUDIENCE");
   }
 
-  if (payload.email_verified !== true && payload.email_verified !== "true") {
+  if (payload.email_verified !== true) {
     throw new Error("EMAIL_NOT_VERIFIED");
   }
 
-  if (!payload.sub || !payload.email) {
+  if (!payload.sub || typeof payload.sub !== "string" || !payload.email || typeof payload.email !== "string") {
     throw new Error("MISSING_SUBJECT_OR_EMAIL");
   }
 
   return {
     verified: true,
-    uid: String(payload.sub),
-    email: String(payload.email).trim().toLowerCase()
+    uid: payload.sub.trim(),
+    email: payload.email.trim().toLowerCase()
   };
+}
+
+/**
+ * Production OIDC verifier: strictly enforces Google JWKS and server-configured Client ID.
+ * Never accepts testJwks or caller-supplied client IDs.
+ */
+export async function verifyProductionGoogleOidcToken(idToken, expectedClientId) {
+  try {
+    return await verifyGoogleOidcToken(idToken, {
+      expectedClientId,
+      jwksUrl: OFFICIAL_GOOGLE_JWKS_URL,
+      fetchImpl: globalThis.fetch,
+      testJwks: null
+    });
+  } catch (err) {
+    throw new Error(`IDENTITY_PROOF_VERIFICATION_FAILED: ${err.message}`);
+  }
 }
 
 export async function verifyExternalIdentityProof(idToken, expectedClientId, options = {}) {
@@ -228,21 +208,6 @@ export async function verifyAdminAuthorization(authorizationHeader, jwtSecret) {
     adminEmail: claims.email,
     role: claims.role
   };
-}
-
-function base64UrlEncode(str) {
-  return base64UrlEncodeBytes(new TextEncoder().encode(str));
-}
-
-function base64UrlEncodeBytes(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
 }
 
 function base64UrlDecode(str) {

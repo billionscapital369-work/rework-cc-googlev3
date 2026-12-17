@@ -1,1 +1,1 @@
-{"root":["./src/App.tsx","./src/license.ts","./src/main.tsx","./src/vite-env.d.ts"],"version":"5.9.3"}
+{"root":["./src/App.tsx","./src/license.ts","./src/main.tsx","./src/vite-env.d.ts","./src/services/backendConfig.ts","./src/services/cloudflareApi.ts"],"version":"5.9.3"}

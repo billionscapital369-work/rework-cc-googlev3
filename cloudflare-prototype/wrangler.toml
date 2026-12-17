@@ -1,6 +1,6 @@
 # ==============================================================================
-# ClinicQueue — Phase 2 Isolated Prototype Configuration ONLY
-# DO NOT DEPLOY in Phase 2. Placeholder bindings only; no live D1/DO created.
+# ClinicQueue — Cloudflare Prototype Worker Configuration (DO NOT DEPLOY YET)
+# Free plan compatible only. No live D1/DO resources created here.
 # Master Licence Control (clinicqueue-license-api / svanam-clinicqueue-control)
 # remains strictly external and unmodified.
 # ==============================================================================
@@ -13,9 +13,17 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 RUNTIME_MODE = "CLOUDFLARE_PROTOTYPE"
 ALLOW_LOCAL_FALLBACK = "false"
+CLINIC_PROJECT_ID = "gen-lang-client-0473210133"
 MASTER_LICENSE_API_URL = "https://clinicqueue-license-api.billionscapital369.workers.dev"
+# Explicitly configure comma-separated HTTPS origins before deployment, e.g.:
+# ALLOWED_ORIGINS = "https://your-portal.pages.dev,https://your-pwa.pages.dev"
+#
+# Required Worker Secrets (NEVER commit real secrets here; provision via Wrangler):
+#   npx wrangler secret put SESSION_JWT_SECRET   # >= 32 bytes random secret
+#   npx wrangler secret put TOKEN_PEPPER         # >= 16 bytes random pepper
+#   npx wrangler secret put GOOGLE_CLIENT_ID     # Google OAuth Client ID for OIDC verification
 
-# Prototype placeholder bindings (no live resources provisioned in Phase 2)
+# Prototype placeholder bindings (provision during approved cutover only)
 # [[d1_databases]]
 # binding = "DB"
 # database_name = "clinicqueue-prototype-db"

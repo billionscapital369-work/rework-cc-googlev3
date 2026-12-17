@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, type Auth } from "firebase/auth";
 import {
@@ -13,6 +13,7 @@ import {
   type Firestore
 } from "firebase/firestore";
 import { verifyPwaSessionWithApi } from "./license";
+import { getPwaBackendMode } from "./services/backendConfig";
 
 type Clinic = {
   id: string;
@@ -147,10 +148,17 @@ let app: FirebaseApp | null = null;
 let auth: Auth | null = null;
 let db: Firestore | null = null;
 
-if (configured) {
+const configuredBackendMode = getPwaBackendMode();
+if (configuredBackendMode === "firebase" && configured) {
   app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
   auth = getAuth(app);
   db = getFirestore(app, FIRESTORE_DB_ID);
+}
+
+function fetchTimeoutSignal(ms = 15000): AbortSignal | undefined {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(ms)
+    : undefined;
 }
 
 const BOOKABLE_STATUSES = new Set(["IN_CLINIC", "IN_TOWN", "AVAILABLE_FOR_BOOKINGS"]);
@@ -368,6 +376,7 @@ export default function App() {
   const [appointment, setAppointment] = useState<Appointment | null>(null);
   const [busy, setBusy] = useState(false);
   const [, setActionBusyId] = useState("");
+  const bookingRequestIdRef = useRef<{ key: string; requestId: string }>({ key: "", requestId: "" });
 
 
   // 1. Firebase Auth + Licensed Session Claim
@@ -472,7 +481,8 @@ export default function App() {
             : CLINIC_API_URL + "/v1/clinics";
           const response = await fetch(endpoint, {
             cache: "no-store",
-            headers: { Authorization: "Bearer " + (await auth!.currentUser!.getIdToken()) }
+            headers: { Authorization: "Bearer " + (await auth!.currentUser!.getIdToken()) },
+            signal: fetchTimeoutSignal(15000)
           });
           if (response.status === 404) {
             if (!disposed) {
@@ -539,7 +549,11 @@ export default function App() {
         if (!user) return;
         const response = await fetch(
           CLINIC_API_URL + "/v1/clinics/" + encodeURIComponent(clinicId) + "/doctors",
-          { cache: "no-store", headers: { Authorization: "Bearer " + (await user.getIdToken()) } }
+          {
+            cache: "no-store",
+            headers: { Authorization: "Bearer " + (await user.getIdToken()) },
+            signal: fetchTimeoutSignal(15000)
+          }
         );
         if (!response.ok) throw new Error("Doctor directory unavailable (" + response.status + ").");
         const data = (await response.json()) as {
@@ -802,6 +816,15 @@ export default function App() {
     if (!/^[6-9]\d{9}$/.test(normalizedMobile)) return setError("Enter a valid 10-digit Indian mobile number.");
     if (clean(village).length < 2) return setError("Enter the village or town.");
     if (unavailable) return setError("Online booking is unavailable for this doctor on " + date + ".");
+    const attemptKey = `${clinicId}|${selectedDoctor.id}|${date}|${normalizedName}|${normalizedMobile}|${clean(village)}|${family}`;
+    if (bookingRequestIdRef.current.key !== attemptKey || !bookingRequestIdRef.current.requestId) {
+      bookingRequestIdRef.current = {
+        key: attemptKey,
+        requestId: crypto.randomUUID()
+      };
+    }
+    const stableRequestId = bookingRequestIdRef.current.requestId;
+
     setBusy(true);
     try {
       const response = await fetch(CLINIC_API_URL + "/v1/bookings/online", {
@@ -810,6 +833,7 @@ export default function App() {
           Authorization: "Bearer " + (await auth.currentUser.getIdToken()),
           "Content-Type": "application/json"
         },
+        signal: fetchTimeoutSignal(20000),
         body: JSON.stringify({
           clinicId,
           doctorId: selectedDoctor.id,
@@ -818,11 +842,12 @@ export default function App() {
           mobileNumber: normalizedMobile,
           villageOrTown: clean(village),
           mobileOwnership: family ? "FAMILY_MEMBER" : "PATIENT_OWN",
-          requestId: crypto.randomUUID()
+          requestId: stableRequestId
         })
       });
       const result = (await response.json()) as { booking?: Booking; error?: string };
       if (!response.ok || !result.booking) throw new Error(result.error || "Booking could not be completed.");
+      bookingRequestIdRef.current = { key: "", requestId: "" };
       setBooking(result.booking);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Booking could not be completed. Please try again.");

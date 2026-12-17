@@ -1,87 +1,51 @@
 # Deployment & Environment Setup Guide
 
+> **Safety Notice**: Firebase (`CLINIC_API_URL` + Firestore + Firebase Auth) remains the active production backend. Do **not** run `wrangler deploy` or provision live Cloudflare resources until a separate production cutover is approved.
+
 ## 1. Prerequisites
-- Node.js 20+ installed.
-- Free Cloudflare account (zero credit card or billing setup required).
-- Wrangler CLI (`npm install -g wrangler` or `npx wrangler`).
+- Node.js 22+ installed (required by `node:sqlite` tests and Vite 6 builds).
+- Cloudflare Free account (zero paid upgrades required when cutover is approved).
 
 ---
 
-## 2. Cloudflare D1 Database Provisioning
+## 2. Cloudflare D1 Migrations (Target Schema)
 
-### Step 1: Create the D1 Database
+`cloudflare-prototype/wrangler.toml` defines the D1 binding (`DB`), Durable Object binding (`CLINIC_QUEUE_ROOM`), and `CLINIC_PROJECT_ID = "gen-lang-client-0473210133"`.
+
+Apply all four SQL migrations in order during an approved setup:
 ```bash
 cd cloudflare-prototype
-npx wrangler d1 create clinicqueue-db
-```
-Wrangler will output the `database_id` and database binding snippet.
-
-### Step 2: Configure `wrangler.toml`
-Add the database binding to `wrangler.toml`:
-```toml
-[[d1_databases]]
-binding = "DB"
-database_name = "clinicqueue-db"
-database_id = "<your-d1-database-id>"
-migrations_dir = "migrations"
-
-[[durable_objects.bindings]]
-name = "CLINIC_QUEUE_ROOM"
-class_name = "ClinicQueueRoom"
-
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["ClinicQueueRoom"]
-```
-
-### Step 3: Apply Relational Schema Migrations
-```bash
 npx wrangler d1 execute clinicqueue-db --remote --file=migrations/0001_initial_schema.sql
 npx wrangler d1 execute clinicqueue-db --remote --file=migrations/0002_indexes_and_outbox.sql
 npx wrangler d1 execute clinicqueue-db --remote --file=migrations/0003_auth_schema.sql
+npx wrangler d1 execute clinicqueue-db --remote --file=migrations/0004_security_hardening.sql
 ```
 
 ---
 
-## 3. Environment Variables & Secrets
+## 3. Secrets & Runtime Environment Variables
 
-Configure required secrets via Wrangler (never commit secrets to git):
+Never commit secrets to git or place defaults in `wrangler.toml`. Provision cryptographic secrets with `wrangler secret put`:
 ```bash
-# 1. Master Licence Key (provided from Master Dashboard)
-npx wrangler secret put CLINIC_LICENCE_KEY
-
-# 2. JWT Secret (min 32 bytes)
+# Generate a >= 32-byte cryptographically random secret locally:
+#   openssl rand -base64 48
 npx wrangler secret put SESSION_JWT_SECRET
 
-# 3. Token Pepper (min 16 bytes)
-npx wrangler secret put TOKEN_PEPPER
-
-# 4. Google Client ID (for RS256 account claiming)
+# Server-configured Google OAuth Client ID for account claiming:
 npx wrangler secret put GOOGLE_CLIENT_ID
 ```
 
-Set runtime environment variables in `wrangler.toml`:
-```toml
-[vars]
-RUNTIME_MODE = "PRODUCTION"
-MASTER_LICENSE_API_URL = "https://clinicqueue-license-api.billionscapital369.workers.dev"
-ALLOWED_ORIGINS = "https://clinicqueue.pages.dev,https://patient.clinicqueue.pages.dev"
-```
+Non-secret configuration variables in `wrangler.toml` (`[vars]`):
+- `RUNTIME_MODE = "PRODUCTION"`
+- `MASTER_LICENSE_API_URL = "https://clinicqueue-license-api.billionscapital369.workers.dev"`
+- `CLINIC_PROJECT_ID = "gen-lang-client-0473210133"`
+- `ALLOWED_ORIGINS = "https://<web-portal-origin>,https://<patient-pwa-origin>"` (HTTPS origins only; localhost is rejected unless `ALLOW_DEV_LOCALHOST_ORIGINS="true"` in dev).
 
 ---
 
-## 4. Deploying the Cloudflare Worker API
-```bash
-npx wrangler deploy
-```
-The Worker will deploy to your free `*.workers.dev` subdomain and start serving requests immediately.
+## 4. Client Backend Opt-In Flags (Default: Firebase)
 
----
-
-## 5. Deploying the Patient PWA to Cloudflare Pages
-```bash
-cd ../patient-pwa
-npm install
-npm run build
-npx wrangler pages deploy dist --project-name clinicqueue-patient-pwa
-```
+All three clients default to **Firebase**:
+- **Web Portal (`src/services/backendConfig.ts`)**: Remains `'firebase'` unless BOTH `VITE_BACKEND_MODE=cloudflare` and `VITE_CLOUDFLARE_API_URL=https://...` are explicitly configured.
+- **Patient PWA (`patient-pwa/src/services/backendConfig.ts`)**: Same explicit opt-in via `VITE_BACKEND_MODE=cloudflare` + HTTPS `VITE_CLOUDFLARE_API_URL`.
+- **Android (`app/src/main/java/com/example/data/BackendModeConfig.kt`)**: Defaults to `BackendMode.FIREBASE` (`CLOUDFLARE_ENABLED_DEFAULT = false`).

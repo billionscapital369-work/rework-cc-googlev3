@@ -6,19 +6,22 @@ The ClinicQueue Master Licence Control system:
 - Runs as an independent, sovereign Cloudflare Worker: `https://clinicqueue-license-api.billionscapital369.workers.dev`.
 - Is managed via `master-dashboard/` and the `svanam-clinicqueue-control` repository.
 - Is **authoritative, external, and strictly immutable** from the clinic application codebase.
-- No licence data, rules, or state machines are copied, modified, or bypassed in the clinic application.
+- No licence records or bypass logic are copied or emulated in the clinic application.
 
 ---
 
 ## 2. Verification Protocol
 
-Every operational request processed by the ClinicQueue Cloudflare Worker API verifies that the clinic holds an active, valid licence.
+Every operational and tenant-protected route processed by the ClinicQueue Cloudflare Worker API verifies that the configured clinic project (`env.CLINIC_PROJECT_ID`) holds an active licence matching `clinic-api/src/license-core.js`.
 
 ```
 Incoming Request
       │
       ▼
-Check In-Memory Cache (TTL: 15s)
+Resolve env.CLINIC_PROJECT_ID (fail closed if missing -> CLINIC_PROJECT_ID_MISSING)
+      │
+      ▼
+Check Keyed In-Memory Cache (TTL: 5s, scoped by endpoint + projectId)
       │
       ├─── Valid & Cached ──► Proceed to Route
       │
@@ -26,25 +29,25 @@ Check In-Memory Cache (TTL: 15s)
                  │
                  ▼
           POST to Master Licence API:
-          `https://clinicqueue-license-api.billionscapital369.workers.dev/v1/license/validate`
+          `https://clinicqueue-license-api.billionscapital369.workers.dev`
           Headers: `Content-Type: application/json`
           Body:
           {
-            "licenseKey": "CLINIC_LICENCE_KEY_FROM_SECRETS",
-            "now": 1797500000000
+            "projectId": "<CLINIC_PROJECT_ID>"
           }
                  │
-                 ├─── Response: status !== "ACTIVE" ──► HTTP 403 (LICENSE_PAUSED / EXPIRED)
-                 │
-                 └─── Response: status === "ACTIVE" ──► Update Cache (TTL: 15s) & Proceed
+                 ├─── Network/5xx Error ──► Clear cache, return HTTP 503 (LICENSE_SERVICE_UNAVAILABLE)
+                 ├─── Mismatched payload.projectId ──► HTTP 403 (WRONG_PROJECT)
+                 ├─── Expired TRIAL or expired/paused/not-found ──► HTTP 403 (EXPIRED / PAUSED / NOT_FOUND)
+                 └─── Active (TRIAL with future expiry or LIFETIME) ──► Update Cache (TTL: 5s) & Proceed
 ```
 
 ---
 
 ## 3. Strict Fail-Closed Design
 
-The integration adheres to strict fail-closed security:
-1. **Missing Key**: If `CLINIC_LICENCE_KEY` is empty, unset, or contains placeholder strings, requests fail immediately with `LICENSE_KEY_MISSING`.
-2. **Network Outage**: If the Master Licence API is unreachable or returns HTTP 5xx, the clinic backend rejects operational writes with `LICENSE_VERIFICATION_FAILED` to prevent unlicenced operation during connectivity disruptions.
-3. **Instant Revocation**: Because cache TTL is capped at 15 seconds, administrative suspension or licence expiry from the Master Dashboard takes effect clinic-wide within 15 seconds.
-4. **No Local Bypass**: The application contains no bypass flags or local licence emulation fallbacks in production.
+1. **Missing Project ID**: If `CLINIC_PROJECT_ID` is empty, unset, or a placeholder value, requests fail immediately (`CLINIC_PROJECT_ID_MISSING`).
+2. **Project Mismatch Protection**: Both client-supplied `:clinicId`/context project hints and the Master Worker response `payload.projectId` must match `env.CLINIC_PROJECT_ID`; mismatches fail with HTTP `403` (`WRONG_PROJECT`).
+3. **Trial Expiry Enforcement**: Even if stale status text says `ACTIVE`, `licenseType === "TRIAL"` with `expiresAt <= now` is rejected as `EXPIRED`.
+4. **Network Outage**: Any network failure or non-OK HTTP status from the Master Worker invalidates cached status and fails closed (`LICENSE_SERVICE_UNAVAILABLE`).
+5. **No Local Bypass**: The Worker contains no `ALLOW_DEV_FALLBACK` or prototype licence bypass switches.
