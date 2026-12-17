@@ -44,6 +44,10 @@ The application code currently reads or writes these clinic subcollections, amon
 
 The migrator also reports categories for several datasets beyond the three nested arrays listed above. Before implementing a production exporter, every source collection and subcollection must be mapped to a destination table or explicitly classified as intentionally excluded with user approval. Do not silently omit a collection.
 
+### Membership source mismatch
+
+The reviewed application code and Firestore security rules show clinic role membership information stored on the clinic document (`ownerUid`, `staffUids`, `doctorUids`, and `receptionistUids`) and in the `doctors` and `receptionists` subcollections. They do not establish a Firestore `memberships` subcollection or membership documents with the `createdAt` and `updatedAt` fields required by `validateMembership()` in the migrator. The D1 `clinic_memberships` table therefore has no verified one-to-one Firestore source in the current repository evidence. Do not synthesize membership timestamps or silently derive membership records. This source-to-target mapping must be explicitly designed and approved before a converter can satisfy the migrator contract.
+
 Platform-admin records and Firebase Authentication accounts require separate source identification and export handling. Confirm the actual production collection/document paths from the repository's data model and project configuration; do not infer a path from a display label.
 
 ## 4. Current implementation status
