@@ -187,3 +187,30 @@ Queue counters and idempotency remain **unmapped for production migration** unti
 5. Define collision and historical-key compatibility behavior for Firestore idempotency records before importing them into `booking_idempotency` and `do_idempotency`.
 
 No production Firestore data was queried or changed. No application, Worker, D1 schema, or Durable Object code was modified in this audit; this is a branch-only documentation update.
+
+### Patient directory and push-token audit (2026-12-18)
+
+#### Patient directory source and target
+
+The Firestore source is `clinics/{clinicId}/patientDirectory/{recordId}`. The inspected Firestore rules allow clinic staff/administrators to read records and clinic owners/staff/administrators to create or update them. The required source fields are `clinicId`, `patientId`, `name`, `mobileNumber`, and `updatedAt`; `createdAt` is permitted but is not required. The rules prohibit deletion.
+
+The inspected Firestore listener in `src/services/clinicRepository.ts` reads this collection and maps its document ID separately as `id`. It also maps patient identity, name, mobile number, village, registration/last-visit dates, WhatsApp consent fields, and record status. Its UI normalization (for example, empty strings/default status) is a display mapping, not proof that those values exist in stored documents.
+
+The Firestore backup-restore write path sets `updatedAt` but does not set `createdAt`. This is permitted by the current source rules. The D1 `patient_directory` table has corresponding patient fields, but requires both `created_at` and `updated_at` as NOT NULL. The current migrator initializes a patientDirectory report category but has no patient-directory validation or insert implementation. Consequently, patient directory migration is not yet implemented, and the target's required creation timestamp does not match the source contract. Do not synthesize a historical `created_at`; either establish a trustworthy source for it or approve a schema/mapping that preserves its absence.
+
+The Cloudflare Worker currently reads patient-directory rows for staff clinic state and exposes a patient restore endpoint. The inspected restore handler generates a new current timestamp for both D1 timestamps and uses the supplied patient ID as the row ID. This restore operation is not a faithful historical Firestore export/import contract: it does not preserve the original Firestore document ID or historical creation time. A dedicated migration converter must preserve the original source document ID and explicit fields, and must not reuse the backup-restore endpoint as a production migration shortcut.
+
+#### Patient push-device tokens
+
+The Firestore source is `clinics/{clinicId}/patientTokens/{userId}`. The rules identify these as patient push-device tokens and require `clinicId`, `uid`, `fcmToken`, `notificationsPermitted`, and `updatedAt`, with optional `platform`. The document key is user-scoped; create/update is restricted to the signed-in user whose UID matches both the document key and stored UID. The user can delete their own token, while staff/administrators have read access under the rule. The token value is constrained to a bounded string.
+
+No corresponding D1 token table, token migration category, patient-token handler, or FCM delivery integration was identified in the inspected Cloudflare migration schema, migrator, and Worker files. The inspected `clinicRepository.ts` contains no patientTokens read/write path. This is a security- and lifecycle-sensitive gap: an FCM registration token is a device delivery credential, not ordinary clinic profile data. Do not export it into general migration JSON, log it, copy it into D1 without a dedicated protected design, or assume it remains valid after changing notification providers/projects.
+
+Before implementing replacement notifications, establish which clients register tokens, which Firebase project/sender currently issues them, how token rotation/revocation and notification consent are handled, and which Cloudflare-compatible delivery provider will replace FCM (if any). Prefer fresh device registration against the approved destination provider rather than importing stale provider-specific tokens. Until that decision is made, explicitly report the source collection as inventoried but intentionally unmigrated; do not silently omit it.
+
+#### Migration decision
+
+- **Patient directory:** blocked. Implement strict validation, source document-ID preservation, source/target timestamp reconciliation, D1 writes, and populated/empty fixture tests before claiming coverage.
+- **Patient push tokens:** no direct migration approved. Keep tokens out of the general exporter until a replacement provider, secret-handling policy, consent behavior, and rotation/revocation lifecycle are specified.
+- The exporter inventory must include both collections and explicitly distinguish an empty collection from an unimplemented or intentionally excluded one.
+- No production Firestore data was queried or changed. No application, Worker, D1 schema, Durable Object, or production configuration was changed in this audit; this is a branch-only source/rules audit.
