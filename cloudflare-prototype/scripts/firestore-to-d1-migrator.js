@@ -652,6 +652,31 @@ export class FirestoreD1Migrator {
         }
         seenClinicIds.add(validated.id);
 
+        if (!Array.isArray(c.memberships)) {
+          report.missingFields.push({ entity: "clinic", id: validated.id, field: "memberships" });
+          throw new Error(
+            c.memberships == null
+              ? `CLINIC_MISSING_MEMBERSHIPS:${validated.id}`
+              : `CLINIC_INVALID_MEMBERSHIPS:${validated.id}`
+          );
+        }
+        if (!Array.isArray(c.doctors)) {
+          report.missingFields.push({ entity: "clinic", id: validated.id, field: "doctors" });
+          throw new Error(
+            c.doctors == null
+              ? `CLINIC_MISSING_DOCTORS:${validated.id}`
+              : `CLINIC_INVALID_DOCTORS:${validated.id}`
+          );
+        }
+        if (!Array.isArray(c.appointments)) {
+          report.missingFields.push({ entity: "clinic", id: validated.id, field: "appointments" });
+          throw new Error(
+            c.appointments == null
+              ? `CLINIC_MISSING_APPOINTMENTS:${validated.id}`
+              : `CLINIC_INVALID_APPOINTMENTS:${validated.id}`
+          );
+        }
+
         bumpCategory("clinics", "validCount", 1);
         report.checksums[`clinic:${validated.id}`] = this.computeChecksum(validated);
 
@@ -757,7 +782,7 @@ export class FirestoreD1Migrator {
         }
 
         // Memberships
-        const memberships = c.memberships || [];
+        const memberships = c.memberships;
         report.categories.clinicMemberships.sourceCount += memberships.length;
         const seenMembershipUids = new Set();
         for (const mem of memberships) {
@@ -807,7 +832,7 @@ export class FirestoreD1Migrator {
         }
 
         // Doctors
-        const doctors = c.doctors || [];
+        const doctors = c.doctors;
         report.categories.doctors.sourceCount += doctors.length;
         const knownDoctorIds = new Set();
         const seenDoctorIds = new Set();
@@ -883,7 +908,7 @@ export class FirestoreD1Migrator {
         }
 
         // Appointments
-        const appointments = c.appointments || [];
+        const appointments = c.appointments;
         report.categories.appointments.sourceCount += appointments.length;
         const seenApptIds = new Set();
         for (const appt of appointments) {

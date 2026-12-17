@@ -65,6 +65,8 @@ test("Firestore-to-D1 Migrator: strict integrity rejection of missing required f
         upiPayeeName: "Valid Payee",
         createdAt: "2026-12-17T00:00:00.000Z",
         updatedAt: "2026-12-17T00:00:00.000Z",
+        memberships: [],
+        doctors: [],
         appointments: [
           {
             id: "appt-bad-enum",
@@ -139,6 +141,8 @@ test("Firestore-to-D1 Migrator: successful valid dataset migration, dry-run zero
         createdAt: "2026-12-17T00:00:00.000Z",
         updatedAt: "2026-12-17T00:00:00.000Z",
         dailyCapacity: 40,
+        memberships: [],
+        doctors: [],
         appointments: [
           {
             id: "appt-1",
@@ -213,6 +217,8 @@ test("Firestore-to-D1 Migrator: preservation of missing optional fields as null 
         createdAt: "2026-12-17T00:00:00.000Z",
         updatedAt: "2026-12-17T00:00:00.000Z",
         // Optional fields intentionally omitted (address, contactNumber, whatsappNumber, clinicInfo, extendedHoursNote, minAdvanceInr, dailyCapacity, themeId, active)
+        memberships: [],
+        doctors: [],
         appointments: [
           {
             id: "appt-opt",
@@ -326,3 +332,122 @@ test("Firestore-to-D1 Migrator: incomplete export with missing required top-leve
   assert.equal(emptyReport.totalMigratedRecords, 0);
   assert.equal(emptyReport.rejectedRecords.length, 0);
 });
+
+test("Firestore-to-D1 Migrator: strict rejection of missing, null, and non-array nested clinic collections, and acceptance of explicit empty arrays", async () => {
+  const d1 = setupTestDb();
+  const migrator = new FirestoreD1Migrator({ dryRun: false, d1Adapter: d1 });
+
+  const makeBaseClinic = (id, extra = {}) => ({
+    id,
+    clinicName: `Clinic ${id}`,
+    ownerUid: `owner-${id}`,
+    townOrCity: "Hubli",
+    doctorName: "Dr. Arvind",
+    doctorSpecialization: "General",
+    upiId: `${id}@upi`,
+    upiPayeeName: `Payee ${id}`,
+    createdAt: "2026-12-17T00:00:00.000Z",
+    updatedAt: "2026-12-17T00:00:00.000Z",
+    ...extra
+  });
+
+  const datasetWithNestedAnomalies = {
+    platformAdmins: [],
+    authUsers: [],
+    clinics: [
+      // 1. Missing memberships (undefined)
+      makeBaseClinic("clinic-no-mem", { doctors: [], appointments: [] }),
+      // 2. Null memberships
+      makeBaseClinic("clinic-null-mem", { memberships: null, doctors: [], appointments: [] }),
+      // 3. Non-array memberships
+      makeBaseClinic("clinic-nonarr-mem", { memberships: "not_an_array", doctors: [], appointments: [] }),
+
+      // 4. Missing doctors (undefined)
+      makeBaseClinic("clinic-no-doc", { memberships: [], appointments: [] }),
+      // 5. Null doctors
+      makeBaseClinic("clinic-null-doc", { memberships: [], doctors: null, appointments: [] }),
+      // 6. Non-array doctors
+      makeBaseClinic("clinic-nonarr-doc", { memberships: [], doctors: { doc1: {} }, appointments: [] }),
+
+      // 7. Missing appointments (undefined)
+      makeBaseClinic("clinic-no-appt", { memberships: [], doctors: [] }),
+      // 8. Null appointments
+      makeBaseClinic("clinic-null-appt", { memberships: [], doctors: [], appointments: null }),
+      // 9. Non-array appointments
+      makeBaseClinic("clinic-nonarr-appt", { memberships: [], doctors: [], appointments: 42 })
+    ]
+  };
+
+  const report = await migrator.migrateDataset(datasetWithNestedAnomalies);
+
+  // All 9 invalid clinics must be rejected
+  assert.equal(report.rejectedRecords.length, 9);
+  assert.equal(report.categories.clinics.rejectedCount, 9);
+  assert.equal(report.categories.clinics.validCount, 0);
+
+  // 1. Missing memberships
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-no-mem" && r.reason === "CLINIC_MISSING_MEMBERSHIPS:clinic-no-mem"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-no-mem" && m.field === "memberships"));
+
+  // 2. Null memberships
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-null-mem" && r.reason === "CLINIC_MISSING_MEMBERSHIPS:clinic-null-mem"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-null-mem" && m.field === "memberships"));
+
+  // 3. Non-array memberships
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-nonarr-mem" && r.reason === "CLINIC_INVALID_MEMBERSHIPS:clinic-nonarr-mem"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-nonarr-mem" && m.field === "memberships"));
+
+  // 4. Missing doctors
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-no-doc" && r.reason === "CLINIC_MISSING_DOCTORS:clinic-no-doc"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-no-doc" && m.field === "doctors"));
+
+  // 5. Null doctors
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-null-doc" && r.reason === "CLINIC_MISSING_DOCTORS:clinic-null-doc"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-null-doc" && m.field === "doctors"));
+
+  // 6. Non-array doctors
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-nonarr-doc" && r.reason === "CLINIC_INVALID_DOCTORS:clinic-nonarr-doc"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-nonarr-doc" && m.field === "doctors"));
+
+  // 7. Missing appointments
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-no-appt" && r.reason === "CLINIC_MISSING_APPOINTMENTS:clinic-no-appt"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-no-appt" && m.field === "appointments"));
+
+  // 8. Null appointments
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-null-appt" && r.reason === "CLINIC_MISSING_APPOINTMENTS:clinic-null-appt"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-null-appt" && m.field === "appointments"));
+
+  // 9. Non-array appointments
+  assert.ok(report.rejectedRecords.some((r) => r.id === "clinic-nonarr-appt" && r.reason === "CLINIC_INVALID_APPOINTMENTS:clinic-nonarr-appt"));
+  assert.ok(report.missingFields.some((m) => m.id === "clinic-nonarr-appt" && m.field === "appointments"));
+
+  // Verify none of the rejected clinics were written to D1
+  const dbCount = await d1.prepare("SELECT COUNT(*) AS count FROM clinics").first();
+  assert.equal(dbCount.count, 0);
+
+  // 10. Explicitly supplied empty arrays are accepted and successfully migrated
+  const cleanExplicitExport = {
+    platformAdmins: [],
+    authUsers: [],
+    clinics: [
+      makeBaseClinic("clinic-clean-empty", {
+        memberships: [],
+        doctors: [],
+        appointments: []
+      })
+    ]
+  };
+
+  const cleanReport = await migrator.migrateDataset(cleanExplicitExport);
+  assert.equal(cleanReport.rejectedRecords.length, 0);
+  assert.equal(cleanReport.categories.clinics.validCount, 1);
+  assert.equal(cleanReport.categories.clinics.rejectedCount, 0);
+  assert.equal(cleanReport.categories.clinicMemberships.sourceCount, 0);
+  assert.equal(cleanReport.categories.doctors.sourceCount, 0);
+  assert.equal(cleanReport.categories.appointments.sourceCount, 0);
+  assert.equal(cleanReport.totalMigratedRecords, 1);
+
+  const cleanDbCount = await d1.prepare("SELECT COUNT(*) AS count FROM clinics WHERE id = 'clinic-clean-empty'").first();
+  assert.equal(cleanDbCount.count, 1);
+});
+
