@@ -332,12 +332,21 @@ export class AuthService {
         .bind(stored.uid)
     ];
 
-    if (typeof this.d1.batch === "function") {
-      await this.d1.batch(stmts);
-    } else {
-      for (const s of stmts) {
-        await s.run();
+    try {
+      if (typeof this.d1.batch === "function") {
+        await this.d1.batch(stmts);
+      } else {
+        for (const s of stmts) {
+          await s.run();
+        }
       }
+    } catch (err) {
+      await this.d1
+        .prepare("UPDATE password_reset_tokens SET used = 0 WHERE token_id = ?")
+        .bind(tokenId)
+        .run()
+        .catch(() => {});
+      throw err;
     }
 
     return { success: true };
@@ -377,13 +386,13 @@ export class AuthService {
    * Enforces server-side verification: client booleans are never accepted.
    * Validates exact UID + email match and executes atomically via D1 batch/conditional updates.
    */
-  async claimAccount({ rawCompoundClaimToken, newPassword, verifiedIdentityProofToken, expectedIdpSecret = this.jwtSecret }) {
+  async claimAccount({ rawCompoundClaimToken, newPassword, verifiedIdentityProofToken, expectedGoogleClientId = "clinicqueue-auth-client-id.apps.googleusercontent.com", testJwks = null }) {
     if (!rawCompoundClaimToken || !newPassword || newPassword.length < 8) {
       throw new Error("INVALID_CLAIM_REQUEST");
     }
 
     // Cryptographically verify identity proof server-side
-    const verifiedIdp = await verifyExternalIdentityProof(verifiedIdentityProofToken, expectedIdpSecret);
+    const verifiedIdp = await verifyExternalIdentityProof(verifiedIdentityProofToken, expectedGoogleClientId, { testJwks });
 
     const parts = rawCompoundClaimToken.split(".");
     if (parts.length !== 2) throw new Error("INVALID_CLAIM_TOKEN");
@@ -428,12 +437,21 @@ export class AuthService {
       ).bind(passwordHash, salt, iterations, now, user.uid)
     ];
 
-    if (typeof this.d1.batch === "function") {
-      await this.d1.batch(activationStmts);
-    } else {
-      for (const s of activationStmts) {
-        await s.run();
+    try {
+      if (typeof this.d1.batch === "function") {
+        await this.d1.batch(activationStmts);
+      } else {
+        for (const s of activationStmts) {
+          await s.run();
+        }
       }
+    } catch (err) {
+      await this.d1
+        .prepare("UPDATE account_claim_tokens SET claimed = 0 WHERE claim_id = ?")
+        .bind(claimId)
+        .run()
+        .catch(() => {});
+      throw err;
     }
 
     return { success: true, uid: user.uid, email: user.email };

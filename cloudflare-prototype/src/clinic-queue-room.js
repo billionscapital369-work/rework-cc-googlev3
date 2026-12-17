@@ -1671,4 +1671,68 @@ export class ClinicQueueRoom {
 
     return { sent, pruned };
   }
+
+  async fetch(request) {
+    this.ensureSchema();
+    const url = new URL(request.url);
+
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      const role = request.headers.get("X-Role") || "PATIENT";
+      const doctorId = url.searchParams.get("doctorId") || "";
+      const operatingDate = url.searchParams.get("operatingDate") || "";
+      this.handleWebSocketUpgrade(server, { role, doctorId, operatingDate });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    const json = (data, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { "Content-Type": "application/json; charset=utf-8" }
+      });
+
+    try {
+      if (url.pathname === "/snapshot" && request.method === "GET") {
+        const operatingDate = url.searchParams.get("operatingDate") || "";
+        const doctorId = url.searchParams.get("doctorId") || "";
+        const snapshot = this.getDoctorQueueSnapshot(operatingDate, doctorId);
+        return json({ snapshot });
+      }
+
+      if (url.pathname === "/book-online" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.bookOnline(body.identity, body.input, body.options || {});
+        return json({ result });
+      }
+
+      if (url.pathname === "/book-walk-in" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.bookWalkIn(body.identity, body.input, body.options || {});
+        return json({ result });
+      }
+
+      if (url.pathname === "/reassign" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.reassignAppointment(body.identity, body.clinicId, body.input, body.options || {});
+        return json({ result });
+      }
+
+      if (url.pathname === "/call-next" && request.method === "POST") {
+        const body = await request.json();
+        const result = await this.callNextPatient(body.identity, body);
+        return json({ result });
+      }
+
+      if (url.pathname === "/flush-outbox" && request.method === "POST") {
+        const result = await this.flushOutboxBestEffort();
+        return json({ result });
+      }
+
+      return json({ error: "DO_ROUTE_NOT_FOUND" }, 404);
+    } catch (err) {
+      return json({ error: err.message || "DO_REQUEST_FAILED" }, 400);
+    }
+  }
 }
+

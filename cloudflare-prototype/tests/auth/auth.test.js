@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import { AuthService } from "../../src/auth/auth-service.js";
 import { hashPassword, verifyPassword, timingSafeEqualHex } from "../../src/auth/crypto-utils.js";
 import { createAccessToken, verifyAccessToken } from "../../src/auth/token-manager.js";
-import { verifyExternalIdentityProof, verifyAdminAuthorization } from "../../src/auth/idp-verifier.js";
+import {
+  verifyExternalIdentityProof,
+  verifyAdminAuthorization,
+  verifyGoogleOidcToken,
+  createTestRs256IdToken,
+  resetJwksCacheForTest
+} from "../../src/auth/idp-verifier.js";
 import { D1SqliteAdapter, applyMigrationsToD1, seedClinicInD1 } from "../helpers/sqlite-harness.js";
 
 const TEST_SECRET = "production_secure_jwt_secret_key_32plus_bytes_long";
@@ -197,11 +203,11 @@ test("Secure account claiming: requires cryptographic IdP assertion, admin autho
     /FORBIDDEN_NOT_ADMIN/
   );
 
-  // Mint a valid IdP proof assertion JWT signed with TEST_SECRET
-  const validIdpAssertion = await createAccessToken(
-    { sub: googleUid, email: googleEmail, email_verified: true, role: "DOCTOR" },
-    TEST_SECRET,
-    { issuer: "https://accounts.google.com", audience: "clinicqueue-auth" }
+  // Mint a genuine RS256 Google OIDC ID token using test JWKS utility
+  const testClientId = "clinicqueue-auth-client-id.apps.googleusercontent.com";
+  const { idToken: validRs256IdToken, testJwks } = await createTestRs256IdToken(
+    { sub: googleUid, email: googleEmail, email_verified: true },
+    { audience: testClientId }
   );
 
   // Claim attempt with invalid IdP proof fails
@@ -210,17 +216,35 @@ test("Secure account claiming: requires cryptographic IdP assertion, admin autho
       rawCompoundClaimToken: claim.claimId,
       newPassword: "StrongPassword123!",
       verifiedIdentityProofToken: "invalid_untrusted_string",
-      expectedIdpSecret: TEST_SECRET
+      expectedGoogleClientId: testClientId,
+      testJwks
     }),
     /IDENTITY_PROOF_VERIFICATION_FAILED/
   );
 
-  // Successful claim with cryptographically verified IdP assertion
+  // Claim attempt with wrong audience fails
+  const { idToken: wrongAudToken, testJwks: wrongAudJwks } = await createTestRs256IdToken(
+    { sub: googleUid, email: googleEmail, email_verified: true },
+    { audience: "wrong-client-id" }
+  );
+  await assert.rejects(
+    authService.claimAccount({
+      rawCompoundClaimToken: claim.claimId,
+      newPassword: "StrongPassword123!",
+      verifiedIdentityProofToken: wrongAudToken,
+      expectedGoogleClientId: testClientId,
+      testJwks: wrongAudJwks
+    }),
+    /IDENTITY_PROOF_VERIFICATION_FAILED/
+  );
+
+  // Successful claim with genuine RS256 cryptographically verified Google OIDC token
   const claimRes = await authService.claimAccount({
     rawCompoundClaimToken: claim.claimId,
     newPassword: "FirstPartyPassword123!",
-    verifiedIdentityProofToken: validIdpAssertion,
-    expectedIdpSecret: TEST_SECRET
+    verifiedIdentityProofToken: validRs256IdToken,
+    expectedGoogleClientId: testClientId,
+    testJwks
   });
   assert.equal(claimRes.success, true);
   assert.equal(claimRes.uid, googleUid);
@@ -230,8 +254,9 @@ test("Secure account claiming: requires cryptographic IdP assertion, admin autho
     authService.claimAccount({
       rawCompoundClaimToken: claim.claimId,
       newPassword: "AnotherPassword123!",
-      verifiedIdentityProofToken: validIdpAssertion,
-      expectedIdpSecret: TEST_SECRET
+      verifiedIdentityProofToken: validRs256IdToken,
+      expectedGoogleClientId: testClientId,
+      testJwks
     }),
     /INVALID_OR_EXPIRED_CLAIM_TOKEN/
   );
@@ -305,24 +330,26 @@ test("Real concurrency tests: simultaneous account claim, refresh rotation, and 
     email: claimEmail
   });
 
-  const validIdpAssertion = await createAccessToken(
-    { sub: claimUid, email: claimEmail, email_verified: true, role: "PATIENT" },
-    TEST_SECRET,
-    { issuer: "https://accounts.google.com", audience: "clinicqueue-auth" }
+  const testClientId = "clinicqueue-auth-client-id.apps.googleusercontent.com";
+  const { idToken: validRs256ClaimAssertion, testJwks: claimTestJwks } = await createTestRs256IdToken(
+    { sub: claimUid, email: claimEmail, email_verified: true },
+    { audience: testClientId }
   );
 
   const claimResults = await Promise.allSettled([
     authService.claimAccount({
       rawCompoundClaimToken: claimLink.claimId,
       newPassword: "Password123!",
-      verifiedIdentityProofToken: validIdpAssertion,
-      expectedIdpSecret: TEST_SECRET
+      verifiedIdentityProofToken: validRs256ClaimAssertion,
+      expectedGoogleClientId: testClientId,
+      testJwks: claimTestJwks
     }),
     authService.claimAccount({
       rawCompoundClaimToken: claimLink.claimId,
       newPassword: "Password456!",
-      verifiedIdentityProofToken: validIdpAssertion,
-      expectedIdpSecret: TEST_SECRET
+      verifiedIdentityProofToken: validRs256ClaimAssertion,
+      expectedGoogleClientId: testClientId,
+      testJwks: claimTestJwks
     })
   ]);
 
@@ -345,4 +372,289 @@ test("Generic authentication errors prevent email enumeration", async () => {
   const res = await authService.requestPasswordReset("nobody@clinicqueue.in");
   assert.equal(res.success, true);
   assert.equal(res.resetToken, null);
+});
+
+test("Google OIDC RS256 token verification: signature tampering, expiration, issuer, audience, and unverified email", async () => {
+  const clientId = "clinicqueue-test-client-id";
+  const { idToken, testJwks } = await createTestRs256IdToken(
+    { sub: "google-uid-123", email: "user@example.com", email_verified: true },
+    { audience: clientId, issuer: "https://accounts.google.com" }
+  );
+
+  // 1. Valid token passes
+  const verified = await verifyGoogleOidcToken(idToken, { expectedClientId: clientId, testJwks });
+  assert.equal(verified.verified, true);
+  assert.equal(verified.uid, "google-uid-123");
+  assert.equal(verified.email, "user@example.com");
+
+  // 2. Tampered signature fails
+  const parts = idToken.split(".");
+  const tamperedSig = parts[2].slice(0, -4) + "AAAA";
+  const tamperedToken = `${parts[0]}.${parts[1]}.${tamperedSig}`;
+  await assert.rejects(
+    verifyGoogleOidcToken(tamperedToken, { expectedClientId: clientId, testJwks }),
+    /INVALID_TOKEN_SIGNATURE/
+  );
+
+  // 3. Expired token fails
+  const { idToken: expiredToken, testJwks: expJwks } = await createTestRs256IdToken(
+    { sub: "google-uid-123", email: "user@example.com", exp: Math.floor(Date.now() / 1000) - 30 },
+    { audience: clientId }
+  );
+  await assert.rejects(
+    verifyGoogleOidcToken(expiredToken, { expectedClientId: clientId, testJwks: expJwks }),
+    /TOKEN_EXPIRED/
+  );
+
+  // 4. Invalid issuer fails
+  const { idToken: badIssuerToken, testJwks: badIssJwks } = await createTestRs256IdToken(
+    { sub: "google-uid-123", email: "user@example.com" },
+    { audience: clientId, issuer: "https://evil.attacker.com" }
+  );
+  await assert.rejects(
+    verifyGoogleOidcToken(badIssuerToken, { expectedClientId: clientId, testJwks: badIssJwks }),
+    /INVALID_TOKEN_ISSUER/
+  );
+
+  // 5. Wrong audience fails
+  await assert.rejects(
+    verifyGoogleOidcToken(idToken, { expectedClientId: "mismatched-client-id", testJwks }),
+    /INVALID_TOKEN_AUDIENCE/
+  );
+
+  // 6. Unverified email fails
+  const { idToken: unverifiedEmailToken, testJwks: unvJwks } = await createTestRs256IdToken(
+    { sub: "google-uid-123", email: "user@example.com", email_verified: false },
+    { audience: clientId }
+  );
+  await assert.rejects(
+    verifyGoogleOidcToken(unverifiedEmailToken, { expectedClientId: clientId, testJwks: unvJwks }),
+    /EMAIL_NOT_VERIFIED/
+  );
+
+  // 7. Malformed structure fails
+  await assert.rejects(
+    verifyGoogleOidcToken("not.a.valid.jwt.structure", { expectedClientId: clientId }),
+    /INVALID_ID_TOKEN_FORMAT/
+  );
+});
+
+test("JWKS rotation and unknown kid handling", async () => {
+  resetJwksCacheForTest();
+
+  // Create Key A and Token A
+  const keyAId = "key-a";
+  const { idToken: tokenA, testJwks: jwksA } = await createTestRs256IdToken(
+    { sub: "user-a", email: "a@example.com", email_verified: true },
+    { kid: keyAId, audience: "test-client" }
+  );
+
+  // Create Key B and Token B
+  const keyBId = "key-b";
+  const { idToken: tokenB, testJwks: jwksB } = await createTestRs256IdToken(
+    { sub: "user-b", email: "b@example.com", email_verified: true },
+    { kid: keyBId, audience: "test-client" }
+  );
+
+  let fetchCallCount = 0;
+  let currentKeysOnServer = [...jwksA.keys];
+
+  const mockFetch = async () => {
+    fetchCallCount++;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ keys: currentKeysOnServer })
+    };
+  };
+
+  // First verification fetches JWKS (fetchCallCount = 1)
+  const resA = await verifyGoogleOidcToken(tokenA, {
+    expectedClientId: "test-client",
+    fetchImpl: mockFetch
+  });
+  assert.equal(resA.verified, true);
+  assert.equal(fetchCallCount, 1);
+
+  // Second verification with same key uses cache (fetchCallCount still 1)
+  const resA2 = await verifyGoogleOidcToken(tokenA, {
+    expectedClientId: "test-client",
+    fetchImpl: mockFetch
+  });
+  assert.equal(resA2.verified, true);
+  assert.equal(fetchCallCount, 1);
+
+  // Now simulate Google key rotation: add key B to server JWKS
+  currentKeysOnServer = [...jwksA.keys, ...jwksB.keys];
+
+  // Token B arrives with unknown kid -> triggers refetch of JWKS and succeeds (fetchCallCount = 2)
+  const resB = await verifyGoogleOidcToken(tokenB, {
+    expectedClientId: "test-client",
+    fetchImpl: mockFetch
+  });
+  assert.equal(resB.verified, true);
+  assert.equal(fetchCallCount, 2);
+
+  // Token signed with unknown key C is refetched and still fails with UNKNOWN_TOKEN_KID
+  const { idToken: tokenC } = await createTestRs256IdToken(
+    { sub: "user-c", email: "c@example.com" },
+    { kid: "key-c-unknown", audience: "test-client" }
+  );
+  await assert.rejects(
+    verifyGoogleOidcToken(tokenC, {
+      expectedClientId: "test-client",
+      fetchImpl: mockFetch
+    }),
+    /UNKNOWN_TOKEN_KID/
+  );
+});
+
+test("Account claim identity mismatch defense: sub or email divergence rejected", async () => {
+  const { authService, d1 } = await setupAuthTestEnv();
+
+  const targetUid = "google_user_target_uid";
+  const targetEmail = "target.doctor@clinicqueue.in";
+  const now = new Date().toISOString();
+
+  await d1
+    .prepare(
+      `INSERT INTO auth_users (uid, email, password_hash, salt, iterations, role, status, created_at, updated_at)
+       VALUES (?, ?, '', '', 100000, 'DOCTOR', 'PENDING_CLAIM', ?, ?)`
+    )
+    .bind(targetUid, targetEmail, now, now)
+    .run();
+
+  const adminToken = await createAccessToken({ uid: "admin_m", email: "admin@c.in", role: "ADMIN" }, TEST_SECRET);
+  const claim = await authService.generateAccountClaimLink({
+    authorizationHeader: `Bearer ${adminToken}`,
+    uid: targetUid,
+    email: targetEmail
+  });
+
+  const testClientId = "clinicqueue-auth-client-id.apps.googleusercontent.com";
+
+  // Divergent sub (attacker presents their own Google account UID)
+  const { idToken: wrongSubToken, testJwks: wrongSubJwks } = await createTestRs256IdToken(
+    { sub: "attacker_google_uid", email: targetEmail, email_verified: true },
+    { audience: testClientId }
+  );
+  await assert.rejects(
+    authService.claimAccount({
+      rawCompoundClaimToken: claim.claimId,
+      newPassword: "NewPassword123!",
+      verifiedIdentityProofToken: wrongSubToken,
+      expectedGoogleClientId: testClientId,
+      testJwks: wrongSubJwks
+    }),
+    /MANDATORY_ACCOUNT_IDENTITY_MISMATCH/
+  );
+
+  // Divergent email (attacker presents their own Google account email)
+  const { idToken: wrongEmailToken, testJwks: wrongEmailJwks } = await createTestRs256IdToken(
+    { sub: targetUid, email: "attacker.doctor@evil.in", email_verified: true },
+    { audience: testClientId }
+  );
+  await assert.rejects(
+    authService.claimAccount({
+      rawCompoundClaimToken: claim.claimId,
+      newPassword: "NewPassword123!",
+      verifiedIdentityProofToken: wrongEmailToken,
+      expectedGoogleClientId: testClientId,
+      testJwks: wrongEmailJwks
+    }),
+    /MANDATORY_ACCOUNT_IDENTITY_MISMATCH/
+  );
+
+  // Confirm user account is STILL PENDING_CLAIM and claim token is unconsumed
+  const user = await d1.prepare("SELECT status FROM auth_users WHERE uid = ?").bind(targetUid).first();
+  assert.equal(user.status, "PENDING_CLAIM");
+
+  const [claimId] = claim.claimId.split(".");
+  const claimRecord = await d1.prepare("SELECT claimed FROM account_claim_tokens WHERE claim_id = ?").bind(claimId).first();
+  assert.equal(claimRecord.claimed, 0);
+});
+
+test("Database failure injection: zero partial state on sensitive transitions", async () => {
+  const { authService, d1 } = await setupAuthTestEnv();
+
+  // Test 1: Injected DB failure during account claim activation
+  const claimUid = "fail_test_uid";
+  const claimEmail = "fail_test@clinicqueue.in";
+  const now = new Date().toISOString();
+
+  await d1
+    .prepare(
+      `INSERT INTO auth_users (uid, email, password_hash, salt, iterations, role, status, created_at, updated_at)
+       VALUES (?, ?, '', '', 100000, 'PATIENT', 'PENDING_CLAIM', ?, ?)`
+    )
+    .bind(claimUid, claimEmail, now, now)
+    .run();
+
+  const adminToken = await createAccessToken({ uid: "admin_f", email: "admin@c.in", role: "ADMIN" }, TEST_SECRET);
+  const claim = await authService.generateAccountClaimLink({
+    authorizationHeader: `Bearer ${adminToken}`,
+    uid: claimUid,
+    email: claimEmail
+  });
+
+  const testClientId = "clinicqueue-auth-client-id.apps.googleusercontent.com";
+  const { idToken, testJwks } = await createTestRs256IdToken(
+    { sub: claimUid, email: claimEmail, email_verified: true },
+    { audience: testClientId }
+  );
+
+  // Inject failure for downstream D1 batch
+  d1.injectNextFailure("SIMULATED_D1_DOWNSTREAM_CRASH");
+
+  await assert.rejects(
+    authService.claimAccount({
+      rawCompoundClaimToken: claim.claimId,
+      newPassword: "Password123!",
+      verifiedIdentityProofToken: idToken,
+      expectedGoogleClientId: testClientId,
+      testJwks
+    }),
+    /SIMULATED_D1_DOWNSTREAM_CRASH/
+  );
+
+  // Verify rollback: claim token is NOT consumed (claimed is 0) and user is still PENDING_CLAIM
+  const [claimId] = claim.claimId.split(".");
+  const claimRec = await d1.prepare("SELECT claimed FROM account_claim_tokens WHERE claim_id = ?").bind(claimId).first();
+  assert.equal(claimRec.claimed, 0, "Claim token must be reverted to 0 if downstream batch fails");
+
+  const userRec = await d1.prepare("SELECT status, password_hash FROM auth_users WHERE uid = ?").bind(claimUid).first();
+  assert.equal(userRec.status, "PENDING_CLAIM");
+  assert.equal(userRec.password_hash, "");
+
+  // Subsequent retry succeeds without error
+  const retryClaim = await authService.claimAccount({
+    rawCompoundClaimToken: claim.claimId,
+    newPassword: "Password123!",
+    verifiedIdentityProofToken: idToken,
+    expectedGoogleClientId: testClientId,
+    testJwks
+  });
+  assert.equal(retryClaim.success, true);
+
+  const finalUser = await d1.prepare("SELECT status FROM auth_users WHERE uid = ?").bind(claimUid).first();
+  assert.equal(finalUser.status, "ACTIVE");
+
+  // Test 2: Injected DB failure during password reset
+  const resetReq = await authService.requestPasswordReset(claimEmail);
+  assert.ok(resetReq.resetToken);
+
+  d1.injectNextFailure("SIMULATED_D1_RESET_CRASH");
+
+  await assert.rejects(
+    authService.resetPassword(resetReq.resetToken, "NewSecurePassword123!"),
+    /SIMULATED_D1_RESET_CRASH/
+  );
+
+  const [resetTokenId] = resetReq.resetToken.split(".");
+  const resetRec = await d1.prepare("SELECT used FROM password_reset_tokens WHERE token_id = ?").bind(resetTokenId).first();
+  assert.equal(resetRec.used, 0, "Reset token must be reverted to used=0 if password update fails");
+
+  // Subsequent retry succeeds
+  const retryReset = await authService.resetPassword(resetReq.resetToken, "NewSecurePassword123!");
+  assert.equal(retryReset.success, true);
 });
