@@ -30,7 +30,7 @@ interface CloudflareTokenStore {
     fun clear()
 }
 
-internal fun interface CloudflareHttpTransport {
+fun interface CloudflareHttpTransport {
     fun execute(
         fullUrl: String,
         method: String,
