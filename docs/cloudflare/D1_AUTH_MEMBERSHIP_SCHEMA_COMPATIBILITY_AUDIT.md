@@ -51,3 +51,25 @@ Therefore, changing only the SQL column to nullable or removing it would break e
 - Android `ClinicRepository.isPlatformAdmin` reads `admins/{uid}` by document ID; this is a read, not a writer.
 - Firestore rules allow individual `get`, deny `list`, and restrict create/update/delete to the bootstrapped-admin condition.
 - The targeted repository trace did not identify an ordinary client-side admin writer. A complete platform-admin inventory still cannot be inferred from client code or list access. Do not synthesize admin rows from hardcoded bootstrap email checks.
+
+## Client and transport consumer audit (follow-up)
+
+The client trace confirms the current global-role and implicit-clinic contract is consumed beyond the auth service:
+
+- Web app `src/services/clinicRepository.ts` maps `login.user.role` and `login.user.clinicId` into its `AuthUserSession`; session restoration repeats that mapping from `GET /v1/auth/me`. The app's API client attaches the bearer token, while clinic operations pass a clinic ID in endpoint paths or request payloads. The login/session object therefore exposes one global role and one server-selected clinic rather than an explicit selected-clinic authorization context.
+- Shared web API client `src/services/cloudflareClinicApi.ts` types the user role as the four-value global enum and types clinicId as optional. It persists user/token state, refreshes access tokens, and exposes `GET /v1/auth/me` as a user plus optional memberships response. This is a compile-time and persisted-session compatibility surface for any future contract version.
+- Android `CloudflareRepository.kt` persists `currentUserRole` and `currentClinicId` from login, refresh, and current-user responses. Its request layer sends the bearer token; clinic operations supply clinic IDs separately. `CloudflareClinicDataSource.kt` uses the current role for a platform-admin check and opens queue WebSockets with the bearer token and clinic ID in the URL. Role and clinic response changes must therefore update Android parsing, persisted session state, admin checks, and WebSocket authorization together.
+- Patient PWA `patient-pwa/src/services/cloudflareApi.ts` persists a user session containing a string role and optional clinicId, manages bearer/refresh tokens, and uses bearer-authenticated clinic-scoped API requests and queue WebSockets. It is primarily a patient workflow, but still depends on the existing token/session shape.
+- The WebSocket transport carries clinicId as a query parameter and the access token separately. A future selected-clinic contract must ensure the server validates membership for that exact clinic on every HTTP and WebSocket path; a client-supplied clinic ID is context, not proof of membership.
+- Android's platform-admin check recognizes `PLATFORM_ADMIN` in its local role/session check, while the prototype JWT verifier's accepted global role enum is `PATIENT`, `DOCTOR`, `RECEPTIONIST`, and `ADMIN`. The platform-admin source must remain separately verified and must not be made equivalent to an ordinary clinic role or inferred from a client-side string.
+
+## Required compatibility plan before runtime implementation
+
+1. Introduce a versioned auth response and token contract with an explicit selected clinic context. Do not silently reinterpret existing `role` or `clinicId` fields.
+2. Inventory and update web, Android, and PWA session models, token persistence/refresh, role-gated UI, HTTP requests, and WebSocket handshake/re-authentication in the same coordinated change.
+3. On the server, derive effective permissions from the active membership for the requested/selected clinic. Reject absent, inactive, or mismatched membership context; never select a clinic by row ordering as an authorization fallback.
+4. Keep identity account status global and platform-admin authority separate. Define an auditable platform-admin verification source before issuing any platform-admin capability.
+5. Add cross-client contract tests for users with multiple clinics, different roles across clinics, multiple role flags within one clinic, no active membership, refresh, WebSocket re-authentication, and platform-admin separation.
+6. Preserve legacy clients only through an explicitly tested compatibility window. Do not remove the global role claim or change D1 schema until the coordinated contract and migration provenance are approved.
+
+This remains a read-only audit. No runtime code, schema, production Firebase data, D1 data, deployment, or cutover was changed.
