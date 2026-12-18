@@ -486,7 +486,8 @@ export class FirestoreD1Migrator {
         auditLogs: { sourceCount: 0, validCount: 0, rejectedCount: 0 },
         dailyClosures: { sourceCount: 0, validCount: 0, rejectedCount: 0 }
       },
-      unimplementedCollections: [],\n      rejectedRecords: [],
+      unimplementedCollections: [],
+      rejectedRecords: [],
       missingFields: [],
       unknownEnums: [],
       anomalies: {
