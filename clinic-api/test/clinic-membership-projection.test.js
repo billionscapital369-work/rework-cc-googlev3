@@ -16,7 +16,9 @@ test("preserves clinic-scoped multi-role and multi-clinic memberships using UID 
  assert.equal(u1c1.isOwner, true); assert.equal(u1c1.isStaff, true); assert.equal(u1c1.isDoctor, true);
  assert.equal(report.memberships.find(x => x.clinicId === "c2").isReceptionist, true);
  assert.equal(report.d1MigrationReady, false);
- assert.equal(report.findingCounts.MEMBERSHIP_TIMESTAMP_MISSING, 2);
+ assert.equal(report.findingCounts.MEMBERSHIP_TIMESTAMP_MISSING, 3);
+ assert.equal(u1c1.createdAt, null);
+ assert.equal(u1c1.updatedAt, null);
 });
 test("does not substitute directory IDs or blank UIDs and reports mismatches", () => {
  const report = buildClinicMembershipProjection(snap([

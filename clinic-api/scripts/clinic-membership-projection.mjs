@@ -101,10 +101,6 @@ export function buildClinicMembershipProjection(snapshot, { generatedAt = "1970-
           continue;
         }
         row.sourceFields.push(collection + ".uid");
-        const createdAt = value(record, "createdAt");
-        const updatedAt = value(record, "updatedAt");
-        if (typeof createdAt === "string" && Number.isFinite(Date.parse(createdAt))) row.createdAt = createdAt;
-        if (typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt))) row.updatedAt = updatedAt;
       }
     }
     for (const row of byUid.values()) {
