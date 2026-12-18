@@ -53,6 +53,14 @@ const VALID_MOBILE_OWNERSHIP = new Set(["PATIENT_OWN", "FAMILY_MEMBER"]);
 const VALID_OVERRIDE_TYPES = new Set(["NONE", "WEEKDAY_CAPACITY", "SUNDAY_HOLIDAY", "OUT_OF_TOWN_EXCEPTION"]);
 const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+// These source collections are inventoried but do not yet have verified converters.
+// Never allow the migrator to silently skip records from them.
+const UNMIGRATED_CLINIC_COLLECTIONS = [
+  "receptionists", "clinicAvailability", "doctorAvailability", "queueCounters",
+  "idempotency", "patientDirectory", "campaigns", "voiceAlertLogs",
+  "auditLogs", "reassignments", "dailyClosures", "patientTokens"
+];
+
 export class FirestoreD1Migrator {
   constructor(options = {}) {
     this.dryRun = options.dryRun !== false; // defaults to true for safety
@@ -478,7 +486,7 @@ export class FirestoreD1Migrator {
         auditLogs: { sourceCount: 0, validCount: 0, rejectedCount: 0 },
         dailyClosures: { sourceCount: 0, validCount: 0, rejectedCount: 0 }
       },
-      rejectedRecords: [],
+      unimplementedCollections: [],\n      rejectedRecords: [],
       missingFields: [],
       unknownEnums: [],
       anomalies: {
@@ -675,6 +683,24 @@ export class FirestoreD1Migrator {
               ? `CLINIC_MISSING_APPOINTMENTS:${validated.id}`
               : `CLINIC_INVALID_APPOINTMENTS:${validated.id}`
           );
+        }
+
+        // Fail closed before any D1 writes if an exported clinic includes a collection
+        // that this migrator cannot faithfully convert yet. Explicit empty arrays are safe.
+        for (const collectionName of UNMIGRATED_CLINIC_COLLECTIONS) {
+          if (!Object.prototype.hasOwnProperty.call(c, collectionName)) continue;
+          const records = c[collectionName];
+          if (!Array.isArray(records)) {
+            throw new Error(`CLINIC_INVALID_UNMIGRATED_COLLECTION:${validated.id}:${collectionName}`);
+          }
+          if (records.length > 0) {
+            report.unimplementedCollections.push({
+              clinicId: validated.id,
+              collection: collectionName,
+              sourceCount: records.length
+            });
+            throw new Error(`CLINIC_UNMIGRATED_COLLECTION_PRESENT:${validated.id}:${collectionName}:${records.length}`);
+          }
         }
 
         bumpCategory("clinics", "validCount", 1);

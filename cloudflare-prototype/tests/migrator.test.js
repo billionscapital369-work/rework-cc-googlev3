@@ -451,3 +451,84 @@ test("Firestore-to-D1 Migrator: strict rejection of missing, null, and non-array
   assert.equal(cleanDbCount.count, 1);
 });
 
+
+
+test("Firestore-to-D1 Migrator: rejects non-empty collections without verified converters before writing a clinic", async () => {
+  const d1 = setupTestDb();
+  const migrator = new FirestoreD1Migrator({ dryRun: false, d1Adapter: d1 });
+  const makeClinic = (id, extra = {}) => ({
+    id,
+    clinicName: `Clinic ${id}`,
+    ownerUid: `owner-${id}`,
+    townOrCity: "Hubli",
+    doctorName: "Dr. Arvind",
+    doctorSpecialization: "General",
+    upiId: `${id}@upi`,
+    upiPayeeName: `Payee ${id}`,
+    createdAt: "2026-12-17T00:00:00.000Z",
+    updatedAt: "2026-12-17T00:00:00.000Z",
+    memberships: [],
+    doctors: [],
+    appointments: [],
+    ...extra
+  });
+
+  const report = await migrator.migrateDataset({
+    platformAdmins: [],
+    authUsers: [],
+    clinics: [
+      makeClinic("clinic-patient-dir", { patientDirectory: [{ id: "patient-1" }] }),
+      makeClinic("clinic-campaigns-malformed", { campaigns: { unexpected: true } }),
+      makeClinic("clinic-tokens", { patientTokens: [{ uid: "patient-uid", fcmToken: "must-not-migrate" }] })
+    ]
+  });
+
+  assert.equal(report.rejectedRecords.length, 3);
+  assert.equal(report.categories.clinics.validCount, 0);
+  assert.equal(report.categories.clinics.rejectedCount, 3);
+  assert.deepEqual(report.unimplementedCollections, [
+    { clinicId: "clinic-patient-dir", collection: "patientDirectory", sourceCount: 1 }
+  ]);
+  assert.ok(report.rejectedRecords.some((r) => r.reason === "CLINIC_INVALID_UNMIGRATED_COLLECTION:clinic-campaigns-malformed:campaigns"));
+  assert.ok(report.rejectedRecords.some((r) => r.reason === "CLINIC_UNMIGRATED_COLLECTION_PRESENT:clinic-tokens:patientTokens:1"));
+
+  const dbCount = await d1.prepare("SELECT COUNT(*) AS count FROM clinics").first();
+  assert.equal(dbCount.count, 0);
+});
+
+test("Firestore-to-D1 Migrator: accepts explicit empty arrays for inventoried but not-yet-converted collections", async () => {
+  const d1 = setupTestDb();
+  const migrator = new FirestoreD1Migrator({ dryRun: false, d1Adapter: d1 });
+  const emptyCollections = Object.fromEntries([
+    "receptionists", "clinicAvailability", "doctorAvailability", "queueCounters",
+    "idempotency", "patientDirectory", "campaigns", "voiceAlertLogs",
+    "auditLogs", "reassignments", "dailyClosures", "patientTokens"
+  ].map((name) => [name, []]));
+
+  const report = await migrator.migrateDataset({
+    platformAdmins: [],
+    authUsers: [],
+    clinics: [{
+      id: "clinic-all-empty",
+      clinicName: "Clinic all empty",
+      ownerUid: "owner-empty",
+      townOrCity: "Hubli",
+      doctorName: "Dr. Arvind",
+      doctorSpecialization: "General",
+      upiId: "empty@upi",
+      upiPayeeName: "Payee empty",
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      memberships: [],
+      doctors: [],
+      appointments: [],
+      ...emptyCollections
+    }]
+  });
+
+  assert.equal(report.rejectedRecords.length, 0);
+  assert.equal(report.unimplementedCollections.length, 0);
+  assert.equal(report.categories.clinics.validCount, 1);
+  const dbCount = await d1.prepare("SELECT COUNT(*) AS count FROM clinics WHERE id = 'clinic-all-empty'").first();
+  assert.equal(dbCount.count, 1);
+});
