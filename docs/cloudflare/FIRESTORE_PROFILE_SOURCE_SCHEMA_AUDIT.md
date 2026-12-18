@@ -51,7 +51,7 @@ Production Auth-to-Firestore reconciliation mapping remains blocked. This audit 
 
 The read-only projection in `clinic-api/scripts/clinic-membership-projection.mjs` now consumes only the verified top-level `clinics` documents and their nested doctor/receptionist directories.
 
-- Clinic UID arrays are the authoritative membership source: `ownerUid`, `staffUids`, `doctorUids`, and `receptionistUids`.
+- Clinic membership fields are the authoritative membership source: singular `ownerUid`, plus the `staffUids`, `doctorUids`, and `receptionistUids` arrays.
 - Multiple roles for the same UID in one clinic are preserved as separate boolean flags; the same UID in multiple clinics remains a separate clinic-scoped membership.
 - Doctor and receptionist directory document IDs are never substituted for Auth UIDs. Only explicit, non-empty directory `uid` fields can corroborate the matching role array.
 - Directory records that do not match the corresponding role array, blank UIDs, duplicate UIDs, malformed arrays, and duplicate directory UIDs are reported as findings. Directory records do not silently create membership rows.

@@ -50,12 +50,14 @@ export function buildClinicMembershipProjection(snapshot, { generatedAt = "1970-
     for (const [field, role] of ROLE_ARRAYS) {
       const raw = value(clinic, field);
       if (raw == null) continue;
-      if (!Array.isArray(raw)) {
-        findings.push({ type: "ROLE_UID_ARRAY_INVALID", clinicId, field });
+      // ownerUid is a singular clinic field; the other role sources are UID arrays.
+      const candidates = field === "ownerUid" && typeof raw === "string" ? [raw] : raw;
+      if (!Array.isArray(candidates)) {
+        findings.push({ type: field === "ownerUid" ? "ROLE_UID_INVALID" : "ROLE_UID_ARRAY_INVALID", clinicId, field });
         continue;
       }
       const seen = new Set();
-      for (const candidate of raw) {
+      for (const candidate of candidates) {
         if (typeof candidate !== "string" || !candidate.trim()) {
           findings.push({ type: "ROLE_UID_INVALID", clinicId, field });
           continue;
