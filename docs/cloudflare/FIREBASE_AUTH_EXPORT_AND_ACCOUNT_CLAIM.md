@@ -78,6 +78,11 @@ Consequently, the synthetic fixture path `clinics/{clinicId}/users` used by reco
 
 The next safe engineering step is to trace the actual application write paths and document the exact profile/membership schema before adding a production mapping. Until then, report-only reconciliation remains fixture-driven and exact-UID-only.
 
+
+## Repository source-path finding
+
+Current source tracing found no explicit `match /users/{userId}` rule and no verified global Firestore user-profile writer. Firebase Google sign-in in the inspected Android and web paths authenticates and returns the Firebase UID but does not create a Firestore profile. Clinic membership is represented primarily by UID arrays on `clinics/{clinicId}`, supplemented by clinic-scoped doctor and receptionist directory records with explicit optional UID fields. These structures do not provide a universal per-user role/status/timestamp record. See `docs/cloudflare/FIRESTORE_PROFILE_SOURCE_SCHEMA_AUDIT.md`; the synthetic `clinics/{clinicId}/users` test path is not a production mapping.
+
 ## Current readiness
 
 - Auth inventory exporter: implemented and covered by synthetic tests; no production Auth query has run.

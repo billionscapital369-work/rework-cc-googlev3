@@ -2,44 +2,47 @@
 
 ## Outcome
 
-No single authoritative global Firestore user-profile collection has been verified in the repository as the source for every D1 auth-user field. Production reconciliation mapping remains blocked. This audit deliberately records what is established by repository rules and what remains unknown; it does not infer a profile path from test fixtures.
+Repository source tracing did not find an authoritative global Firestore user-profile collection or a complete per-user membership collection. The previous candidate `users/{userId}` must **not** be treated as a verified source: the current `firestore.rules` has a global default-deny rule and no explicit `match /users/{userId}` block. The current Android and web Firebase sign-in functions authenticate with Firebase Auth and return the UID/email/display name; they do not create a global Firestore user profile.
 
-## Verified structures
+Production Auth-to-Firestore reconciliation mapping remains blocked. This audit records source code facts only; no production data was queried.
 
-Source: `firestore.rules`.
+## Verified source structures and write paths
 
-| Firestore path | Verified meaning | Migration limitation |
+| Source path | Verified writer/behavior | Migration meaning and limitation |
 |---|---|---|
-| `admins/{userId}` | Separate admin document; individual get is allowed to the matching UID or an admin; list is denied. | Not a complete user directory. |
-| `clinics/{clinicId}` | Clinic record with `ownerUid`, `staffUids`, `doctorUids`, and `receptionistUids` authorization fields. | UID arrays do not carry per-membership timestamps or complete user profile attributes. |
-| `clinics/{clinicId}/doctors/{doctorId}` | Clinic-scoped doctor directory record. | Document ID is not proven to equal Auth UID; inspect explicit `uid` field where present. |
-| `clinics/{clinicId}/receptionists/{receptionistId}` | Clinic-scoped receptionist directory record. | Document ID is not proven to equal Auth UID; inspect explicit `uid` field where present. |
-| `users/{userId}` | Rule permits self-read (or admin read) of a user document. | Rules alone do not establish the writer, required fields, or whether every Auth identity has a document. |
+| `admins/{userId}` | Android repository checks whether the UID document exists. Rules permit individual get but deny list. Admin writes are permitted only through the bootstrap-admin rule; no normal app writer was verified in the inspected paths. | Separate platform-admin marker, not a complete user directory. Cannot enumerate all admins through the app's permitted list operation. |
+| `clinics/{clinicId}` | Android and web clinic setup create clinic documents with `ownerUid`, `staffUids`, `doctorUids`, `receptionistUids`, clinic fields, and server `createdAt`/`updatedAt`. Roster synchronization recalculates UID arrays from clinic directory records. | This is the primary observed clinic authorization/membership representation. UID arrays have no per-membership timestamps and no email/name/account-status record for every UID. |
+| `clinics/{clinicId}/doctors/{doctorId}` | Android and web create/update directory records with explicit `uid` (which may be blank), email, name, active flag, and server `createdAt` on create plus `updatedAt`. | Clinic-scoped role directory, not a global profile. Document ID is a doctor directory ID such as `DR001`, not necessarily Auth UID. Match only by explicit non-empty `uid`. |
+| `clinics/{clinicId}/receptionists/{receptionistId}` | Android writes explicit `uid`, email, name, active, and server timestamps. Rules allow `uid` as an optional field. | Clinic-scoped role directory, not a global profile. Document ID is a receptionist directory ID, not necessarily Auth UID. Match only by explicit non-empty `uid`. |
+| `users/{userId}` | No explicit rule block or writer was found in the audited current source. The global default-deny rule applies. | Not a verified collection. Do not export or map this path based on the earlier synthetic test fixture. |
+
+## Auth and application identity facts
+
+- Android Google sign-in obtains a Firebase Auth credential; web `signInWithGoogleFirebase()` returns UID, email, and display name from the Firebase Auth user. Neither inspected sign-in path writes a Firestore profile document.
+- The app's effective clinic roles are represented by clinic UID arrays and doctor/receptionist directory records; the source does not establish one canonical global role field per Auth identity.
+- `admins/{uid}` existence is used by Android as a platform-admin check, but list access is denied by rules. Do not infer a complete admin inventory from this check.
+- The web client contains demo personas/local data. Those are not production identity records and must never be used as migration source data.
 
 ## Reconciliation constraints
 
-- Reconciliation joins Firebase Auth identities to profile records by exact UID only.
-- Email is a duplicate-detection signal, never an identity merge key.
-- A clinic's UID arrays are authorization membership evidence, not a substitute for a user profile or membership record with source timestamps.
-- A directory document ID must not be treated as a UID unless the source contract explicitly guarantees that equivalence.
-- Do not derive role from a Google provider, status from the Auth disabled flag, or application `updatedAt` from Auth last-sign-in metadata.
-- Do not invent `createdAt`/`updatedAt` for memberships from clinic or user timestamps.
-- The reconciliation mapping must explicitly name collection path patterns and field names. There is no production default.
+- Auth identity matching is exact UID only. Email is a duplicate-detection signal, never an identity merge key.
+- Doctor/receptionist directory document IDs are not UIDs. Use explicit `uid` fields only when present and non-empty.
+- Clinic UID arrays establish authorization membership, not a timestamped membership record.
+- Do not derive application role from Google provider type, application status from Auth disabled alone, or `updatedAt` from Auth sign-in metadata.
+- Do not invent membership timestamps from clinic or user timestamps.
+- The synthetic fixture path `clinics/{clinicId}/users` in `clinic-api/test/firebase-auth-firestore-reconcile.test.js` is test-only and is not a production mapping.
+- Any production mapping must explicitly identify source paths, UID fields, role semantics, status semantics, and timestamp provenance. It must support multi-clinic memberships and conflicting roles without silently choosing one.
 
-## Test-fixture warning
+## Remaining source-tracing and design work
 
-The synthetic fixture path `clinics/{clinicId}/users` in `clinic-api/test/firebase-auth-firestore-reconcile.test.js` exists only to exercise the report generator. It is not evidence that this collection exists in production. Do not copy that mapping into a production mapping file without verifying the actual app write path and source records.
-
-## Remaining source-tracing work
-
-1. Trace all Firestore write operations for `users/{uid}`, `admins/{uid}`, doctor directory records, and receptionist directory records across Android, web, and Cloud Functions.
-2. Record the actual fields written, including role, account status, UID, and source timestamps.
-3. Determine whether clinic membership has a first-class source record or only clinic-level UID arrays.
-4. Add a versioned, explicit mapping only after these facts are verified; cover it with synthetic fixtures and negative tests.
-5. Keep production exports local, encrypted, read-only, and outside GitHub Actions.
+1. Complete a repository-wide search for every `admins/{uid}` writer and any privileged server-side profile writer not covered by the client repository files.
+2. Define how the target `auth_users` role/status fields represent users with multiple clinic roles and clinic memberships; do not collapse clinic-specific roles into a global role without an explicit product rule.
+3. Design a deterministic transformation from clinic UID arrays plus explicit doctor/receptionist directory records. Preserve each clinic relationship and report missing directory metadata or timestamp provenance.
+4. Keep platform-admin inventory separate unless an authorized, auditable source export can enumerate it.
+5. Add a versioned mapping only after the above semantics are approved and backed by verified source writers.
 
 ## Safety status
 
-- No production Firebase data queried or changed by this audit.
+- No production Firebase Auth or Firestore data queried or changed.
 - No D1 writes, Cloudflare deployment, or cutover.
 - Master Licence Control remains out of scope and unchanged.
