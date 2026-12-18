@@ -54,6 +54,30 @@ Keep the output encrypted and access-restricted. Never commit it, upload it as a
 5. Use synthetic fixtures in CI only. Never put production exports or credentials in CI artifacts/logs.
 6. Keep migration dry-run until separately authorized.
 
+
+## Firestore profile-source schema audit
+
+The repository audit does **not** establish a single authoritative global Firestore user-profile collection with all fields required by the D1 auth contract.
+
+Verified source structures from `firestore.rules`:
+
+- `admins/{userId}` is a separate admin document path. Its rule permits an individual document read by that UID (or an admin), disables list access, and permits writes only through the bootstrap-admin condition. It is not evidence of a complete all-user profile directory.
+- `clinics/{clinicId}` stores clinic-level authorization UID lists: `ownerUid`, `staffUids`, `doctorUids`, and `receptionistUids`. These are membership/authorization fields on a clinic document, not standalone per-user profiles and do not provide per-membership creation/update timestamps.
+- `clinics/{clinicId}/doctors/{doctorId}` and `clinics/{clinicId}/receptionists/{receptionistId}` are clinic-scoped directory records. Their document IDs are not proven to be Firebase Auth UIDs; a `uid` field is optional in the documented rules for some records and must be read from each source record, never inferred from its document ID.
+- The `/users/{userId}` rule allows a signed-in user to read their own document (or an admin to read it), but that rule alone does not prove which application code writes the document or that it contains the role, status, and timestamps required by the migrator.
+
+Consequently, the synthetic fixture path `clinics/{clinicId}/users` used by reconciliation tests is a test mapping only, **not a verified production mapping**. Do not run a production reconciliation using that path unless the actual writer/schema is independently verified. The reconciliation CLI requires an explicit mapping file and must not gain an implicit default.
+
+### Mapping decision
+
+- Global profile collection path: unresolved.
+- UID field and role/status field locations: unresolved across the candidate sources.
+- Source of application-level `createdAt` and `updatedAt`: unresolved for user identities and clinic membership assignments.
+- Clinic membership reconstruction: requires an explicit, tested transformation from clinic UID lists and directory records; do not synthesize membership timestamps.
+- Production Auth/Firestore exports: not authorized or executed.
+
+The next safe engineering step is to trace the actual application write paths and document the exact profile/membership schema before adding a production mapping. Until then, report-only reconciliation remains fixture-driven and exact-UID-only.
+
 ## Current readiness
 
 - Auth inventory exporter: implemented and covered by synthetic tests; no production Auth query has run.
