@@ -46,3 +46,17 @@ Production Auth-to-Firestore reconciliation mapping remains blocked. This audit 
 - No production Firebase Auth or Firestore data queried or changed.
 - No D1 writes, Cloudflare deployment, or cutover.
 - Master Licence Control remains out of scope and unchanged.
+
+## Deterministic clinic-membership projection (version 1)
+
+The read-only projection in `clinic-api/scripts/clinic-membership-projection.mjs` now consumes only the verified top-level `clinics` documents and their nested doctor/receptionist directories.
+
+- Clinic UID arrays are the authoritative membership source: `ownerUid`, `staffUids`, `doctorUids`, and `receptionistUids`.
+- Multiple roles for the same UID in one clinic are preserved as separate boolean flags; the same UID in multiple clinics remains a separate clinic-scoped membership.
+- Doctor and receptionist directory document IDs are never substituted for Auth UIDs. Only explicit, non-empty directory `uid` fields can corroborate the matching role array.
+- Directory records that do not match the corresponding role array, blank UIDs, duplicate UIDs, malformed arrays, and duplicate directory UIDs are reported as findings. Directory records do not silently create membership rows.
+- A directory record's own valid `createdAt` and `updatedAt` may be carried through for the corresponding role record, but they do not establish timestamps for other role assignments. No clinic-level or generated timestamps are copied into membership rows.
+- Missing membership timestamps remain null and produce `MEMBERSHIP_TIMESTAMP_MISSING`; the report marks D1 migration readiness false while any such finding exists.
+- This projection is a deterministic report only. It performs no Auth lookup, production request, D1 write, Cloudflare deployment, or cutover. Synthetic tests run in GitHub Actions.
+
+This does not resolve the target-schema question for users with multiple roles, nor the missing per-membership timestamp problem. Do not feed this projection directly to the existing migrator until a reviewed conversion contract addresses those blockers.
