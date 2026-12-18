@@ -4,9 +4,11 @@
 
 This utility creates a local archival snapshot from Firestore. It is not valid input for FirestoreD1Migrator, does not perform a D1 migration, and does not modify Firebase data.
 
-It reads top-level `platformAdmins` and `clinics`, plus the explicitly enumerated clinic subcollections in `clinic-api/scripts/firestore-source-export.mjs`. It does not discover arbitrary or unknown subcollection names. Empty arrays mean only that a configured collection returned no documents.
+The exporter recursively discovers collection IDs beneath the database root and every discovered document, then lists each discovered collection with pagination. This includes unknown and nested collection names rather than relying on a fixed allowlist. Empty discovered collections are represented as empty arrays. The inventory records each discovered collection and its document count.
 
-It never requests `patientTokens`. Firebase Authentication users are not included and require a separate export.
+Firestore's `documents:listCollectionIds` REST method uses HTTP POST, but it is a read-only listing operation: it only returns collection IDs and does not create, update, or delete data. Document listing continues to use GET. The exporter uses POST only for this documented discovery method and GET for document pages. See the [Firestore REST API reference](https://firebase.google.com/docs/firestore/reference/rest/v1/projects.databases.documents/listCollectionIds).
+
+The exporter never requests a collection whose ID is exactly `patientTokens), at any nesting level. It records that collection as `excluded_sensitive` without reading its documents. Firebase Authentication users are not included and require a separate export.
 
 ## Access prerequisites
 
@@ -43,14 +45,15 @@ If authentication or permissions fail, stop and resolve access with the project 
 ## Output handling
 
 - Firestore field encodings, document IDs, source paths, and source create/update times are retained.
-- Empty configured subcollections are represented as empty arrays with a zero count.
-- `patientTokens` is marked `excluded_sensitive`; token documents are not read.
+- All discovered collection IDs are recorded recursively, including unknown nested collections and empty collections.
+- Document listing is paginated; collection-ID discovery is also paginated.
+- `patientTokens` is marked `excluded_sensitive`; token documents are not read, regardless of nesting.
 - Firebase Auth users are marked as not included.
 - Snapshot data is sensitive clinic data. Store it encrypted with restricted access and approved retention. Do not commit it, upload it to GitHub, paste it into chat, or put it in a public/shared folder.
 - Keep an independent protected backup before any future migration.
 
 ## Before any migration
 
-Do not pass this snapshot to the current migrator. Further work must separately export Firebase Auth users, discover unknown subcollections, resolve source-to-target mappings and timestamp gaps without inventing data, implement all required converters, and validate counts/references against controlled fixtures.
+Do not pass this snapshot to the current migrator. Further work must separately export Firebase Auth users, resolve source-to-target mappings and timestamp gaps without inventing data, implement all required converters, and validate counts/references against controlled fixtures.
 
 No production Firebase reads are run by GitHub Actions. The workflow runs tests only and does not deploy to Cloudflare.

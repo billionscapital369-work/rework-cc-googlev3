@@ -64,13 +64,15 @@ jobs:
       - name: Confirm prototype deployment bindings remain unprovisioned
         shell: bash
         run: |
-          if grep -Eq '^[[:space:]]*\[\[d1_databases\]\]|^[[:space:]]*\[\[durable_objects\.bindings\]\]' cloudflare-prototype/wrangler.toml; then
+          if grep -Eq '^[[:space:]]*\\[\\[d1_databases\\]\\]|^[[:space:]]*\\[\\[durable_objects\\.bindings\\]\\]' cloudflare-prototype/wrangler.toml; then
             echo "::error::Prototype Wrangler config contains active Cloudflare resource bindings. Review and authorize provisioning separately."
             exit 1
           fi
           echo "No active D1 or Durable Object bindings found; this workflow does not deploy or access production."
           test -f clinic-api/scripts/firestore-source-export.mjs
-          grep -q "method: \"GET\"" clinic-api/scripts/firestore-source-export.mjs
-          grep -q "collections.patientTokens = null" clinic-api/scripts/firestore-source-export.mjs
+          grep -q 'method: "GET"' clinic-api/scripts/firestore-source-export.mjs
+          grep -q 'method: "POST"' clinic-api/scripts/firestore-source-export.mjs
+          grep -q 'listCollectionIds' clinic-api/scripts/firestore-source-export.mjs
+          grep -q 'SENSITIVE_COLLECTION_IDS' clinic-api/scripts/firestore-source-export.mjs
           test -f docs/cloudflare/FIRESTORE_READ_ONLY_EXPORT.md
-          echo "Read-only exporter and handling safeguards are present."
+          echo "Recursive read-only exporter and handling safeguards are present."

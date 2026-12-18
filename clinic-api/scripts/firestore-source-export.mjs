@@ -2,22 +2,30 @@ import { open, link, unlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const COLLECTIONS = [
-  "memberships", "doctors", "appointments", "receptionists", "availability",
-  "doctorAvailability", "queueCounters", "idempotency", "patientDirectory",
-  "campaigns", "voiceAlertLogs", "auditLogs", "reassignments", "dailyClosures"
-];
+const SENSITIVE_COLLECTION_IDS = new Set(["patientTokens"]);
 
 export function createReader({ projectId, databaseId, accessToken, fetchImpl = fetch }) {
   const root = "https://firestore.googleapis.com/v1/projects/" +
     encodeURIComponent(projectId) + "/databases/" + encodeURIComponent(databaseId) + "/documents/";
-  return async pathName => {
-    const response = await fetchImpl(root + pathName, {
-      method: "GET", headers: { Authorization: "Bearer " + accessToken }
-    });
+  const headers = { Authorization: "Bearer " + accessToken };
+  const readPage = async pathName => {
+    const response = await fetchImpl(root + pathName, { method: "GET", headers });
     if (!response.ok) throw new Error("FIRESTORE_READ_FAILED:" + response.status);
     return response.json();
   };
+  readPage.listCollectionIds = async (documentPath, pageToken = "") => {
+    const parent = documentPath ? root + documentPath : root.replace(/\/$/, "");
+    const body = { pageSize: 1000 };
+    if (pageToken) body.pageToken = pageToken;
+    const response = await fetchImpl(parent + ":listCollectionIds", {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (!response.ok) throw new Error("FIRESTORE_COLLECTION_DISCOVERY_FAILED:" + response.status);
+    return response.json();
+  };
+  return readPage;
 }
 
 async function allDocs(readPage, collectionPath) {
@@ -40,29 +48,65 @@ async function allDocs(readPage, collectionPath) {
   return docs;
 }
 
-export async function collectSnapshot({ projectId, databaseId, readPage, exportedAt }) {
-  if (!projectId || !databaseId || typeof readPage !== "function") throw new Error("EXPORT_CONFIG_REQUIRED");
-  const platformAdmins = await allDocs(readPage, "platformAdmins");
-  const clinicDocs = await allDocs(readPage, "clinics");
-  const clinics = [];
-  for (const clinic of clinicDocs) {
-    const collections = {};
-    const inventory = {};
-    for (const name of COLLECTIONS) {
-      const docs = await allDocs(readPage, "clinics/" + encodeURIComponent(clinic.id) + "/" + name);
-      collections[name] = docs;
-      inventory[name] = { documentCount: docs.length, status: "read" };
-    }
-    // Never fetch push-token documents.
-    collections.patientTokens = null;
-    inventory.patientTokens = { documentCount: null, status: "excluded_sensitive" };
-    clinics.push({ ...clinic, collections, collectionInventory: inventory });
+async function allCollectionIds(readPage, documentPath) {
+  if (typeof readPage.listCollectionIds !== "function") {
+    throw new Error("FIRESTORE_COLLECTION_DISCOVERY_REQUIRED");
   }
+  const ids = [];
+  let pageToken = "";
+  do {
+    const page = await readPage.listCollectionIds(documentPath, pageToken);
+    ids.push(...(page.collectionIds || []));
+    pageToken = page.nextPageToken || "";
+  } while (pageToken);
+  return ids.sort();
+}
+
+async function collectDocumentSubcollections(readPage, docs) {
+  for (const doc of docs) {
+    const documentPath = doc.sourcePath.split("/documents/")[1];
+    if (!documentPath) throw new Error("FIRESTORE_DOCUMENT_PATH_INVALID");
+    const childCollections = await collectCollections(readPage, documentPath);
+    doc.collections = childCollections.collections;
+    doc.collectionInventory = childCollections.inventory;
+  }
+}
+
+async function collectCollections(readPage, parentPath) {
+  const collections = {};
+  const inventory = {};
+  const ids = await allCollectionIds(readPage, parentPath);
+  for (const collectionId of ids) {
+    if (SENSITIVE_COLLECTION_IDS.has(collectionId)) {
+      collections[collectionId] = null;
+      inventory[collectionId] = { documentCount: null, status: "excluded_sensitive" };
+      continue;
+    }
+    const collectionPath = parentPath ? parentPath + "/" + collectionId : collectionId;
+    const docs = await allDocs(readPage, collectionPath);
+    await collectDocumentSubcollections(readPage, docs);
+    collections[collectionId] = docs;
+    inventory[collectionId] = { documentCount: docs.length, status: "read" };
+  }
+  return { collections, inventory };
+}
+
+export async function collectSnapshot({ projectId, databaseId, readPage, exportedAt }) {
+  if (!projectId || !databaseId || typeof readPage !== "function" ||
+      typeof readPage.listCollectionIds !== "function") throw new Error("EXPORT_CONFIG_REQUIRED");
+  const discovered = await collectCollections(readPage, "");
   return {
-    format: "clinicqueue.firestore-source-snapshot", formatVersion: 1,
+    format: "clinicqueue.firestore-source-snapshot", formatVersion: 2,
     projectId, databaseId, exportedAt: exportedAt || new Date().toISOString(),
-    compatibility: { migratorInput: false, firebaseAuthUsersIncluded: false },
-    platformAdmins, clinics
+    compatibility: {
+      migratorInput: false, firebaseAuthUsersIncluded: false,
+      collectionDiscovery: "recursive", patientTokensIncluded: false
+    },
+    collectionInventory: discovered.inventory,
+    collections: discovered.collections,
+    // Preserve the established top-level accessors for known application collections.
+    platformAdmins: discovered.collections.platformAdmins ?? [],
+    clinics: discovered.collections.clinics ?? []
   };
 }
 
@@ -98,7 +142,7 @@ async function main(args = process.argv.slice(2), env = process.env) {
   });
   const snapshot = await collectSnapshot({ projectId: env.CLINIC_PROJECT_ID, databaseId, readPage });
   await saveNewFile(args[index + 1], JSON.stringify(snapshot, null, 2) + "\n");
-  process.stdout.write("Snapshot saved. patientTokens excluded; Firebase Auth users not included.\n");
+  process.stdout.write("Snapshot saved. Recursive collection inventory complete; patientTokens excluded; Firebase Auth users not included.\n");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
