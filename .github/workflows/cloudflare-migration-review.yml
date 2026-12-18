@@ -15,6 +15,7 @@ on:
     branches:
       - migration/export-pipeline-review
     paths:
+      - "clinic-api/**"
       - "cloudflare-prototype/**"
       - "docs/cloudflare/**"
       - "firestore.rules"
@@ -68,3 +69,8 @@ jobs:
             exit 1
           fi
           echo "No active D1 or Durable Object bindings found; this workflow does not deploy or access production."
+          test -f clinic-api/scripts/firestore-source-export.mjs
+          grep -q "method: \"GET\"" clinic-api/scripts/firestore-source-export.mjs
+          grep -q "collections.patientTokens = null" clinic-api/scripts/firestore-source-export.mjs
+          test -f docs/cloudflare/FIRESTORE_READ_ONLY_EXPORT.md
+          echo "Read-only exporter and handling safeguards are present."
