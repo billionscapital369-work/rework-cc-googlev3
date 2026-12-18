@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "node --check src/index.js && node --check src/firestore-rest.js && node --test test/*.test.js",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "export:firestore:read-only": "node scripts/firestore-source-export.mjs"
   },
   "dependencies": {
     "jose": "^5.9.6"

@@ -5,6 +5,7 @@ on:
     branches:
       - migration/export-pipeline-review
     paths:
+      - "clinic-api/**"
       - "cloudflare-prototype/**"
       - "docs/cloudflare/**"
       - "firestore.rules"
@@ -47,6 +48,10 @@ jobs:
           test -d cloudflare-prototype/tests
       - name: Run Cloudflare prototype tests
         run: npm test --prefix cloudflare-prototype
+      - name: Install Clinic API dependencies
+        run: npm ci --prefix clinic-api
+      - name: Run Clinic API and exporter tests
+        run: npm test --prefix clinic-api
 
   migration-safety:
     name: Verify migration remains non-deploying
