@@ -42,7 +42,7 @@ jobs:
       - name: Confirm prototype deployment bindings remain unprovisioned
         shell: bash
         run: |
-          if grep -Eq '^[[:space:]]*\\[\\[d1_databases\\]\\]|^[[:space:]]*\\[\\[durable_objects\\.bindings\\]\\]' cloudflare-prototype/wrangler.toml; then
+          if grep -Eq '^[[:space:]]*\[\[d1_databases\]\]|^[[:space:]]*\[\[durable_objects\.bindings\]\]' cloudflare-prototype/wrangler.toml; then
             echo "::error::Prototype Wrangler config contains active Cloudflare resource bindings."
             exit 1
           fi
