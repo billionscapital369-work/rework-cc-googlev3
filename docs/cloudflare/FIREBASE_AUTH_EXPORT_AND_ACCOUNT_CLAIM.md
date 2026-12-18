@@ -1,55 +1,66 @@
 # Firebase Authentication export and first-party account-claim audit
 
-## Current source authentication evidence
+## Source authentication and target contract
 
-The Android sign-in implementation in `app/src/main/java/com/example/auth/GoogleAuthHelper.kt` obtains a Google ID token and signs in through `Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(...))`. The application therefore relies on Firebase Authentication for the current Google identity session.
+Android signs in with a Google ID token through Firebase Authentication. Firebase Auth identity records are separate from Firestore clinic/profile documents. The migrator requires UID, email, application role, auth status, createdAt, and updatedAt. Auth alone cannot establish role, clinic memberships, account status, or application update timestamps. Never derive role from provider type, status from disabled alone, or updatedAt from sign-in metadata. Resolve these values from verified Firestore records; report gaps and conflicts without defaults.
 
-A Firebase Authentication user record is a separate source from Firestore clinic/profile documents. An Auth user inventory can identify Firebase UIDs and provider identity metadata, but it does not by itself establish ClinicQueue application roles, clinic memberships, account status, or the required application-level update timestamp.
+## Read-only Auth inventory exporter
 
-## Migrator contract and target schema
+`clinic-api/scripts/firebase-auth-source-export.mjs` uses the documented Identity Toolkit Admin endpoint:
+- `GET https://identitytoolkit.googleapis.com/v1/projects/{projectId}/accounts:batchGet`
+- Requires IAM permission `firebaseauth.users.get` and an OAuth token with an accepted scope such as `cloud-platform`.
+- Paginates with `nextPageToken`, requesting at most 1,000 records per page.
+- GET only; it does not create, update, delete, sign in, or revoke tokens.
 
-The current Firestore-to-D1 migrator requires each `authUsers` record to contain:
-- `uid`
-- `email`
-- `role` in the approved application role set
-- `status` in `PENDING_CLAIM`, `ACTIVE`, or `DISABLED`
-- `createdAt`
-- `updatedAt`
+The separate `clinicqueue.firebase-auth-inventory` output is explicitly marked `migratorInput: false`. It preserves UID, email, email verification, display name, disabled flag, source creation/last-sign-in metadata, and provider ID/provider UID pairs. Missing values remain null; source timestamp strings are unmodified.
 
-It optionally accepts `displayName`, `authOrigin`, `passwordHash`, `salt`, `iterations`, and `accountStatus`. The migrator writes the identity into both `auth_users` and `users`.
+Password hashes/salts, custom claims, MFA data, tokens, refresh/session data, phone numbers, and provider secrets are not serialized. Duplicate normalized emails are reported without merging identities; duplicate UIDs stop the export. Output is created outside the repository with restrictive permissions and is never overwritten.
 
-The D1 schema separates:
-- `auth_users`: UID, email, password credential fields, role, auth status, and timestamps.
-- `users`: UID, email, display name, auth origin, account status, and timestamps.
+### Manual Windows PowerShell invocation
 
-A Firebase Auth export alone cannot populate the complete migrator contract. Do not derive `role` from provider type, `status` from `disabled` alone, or `updatedAt` from last sign-in/creation metadata. Resolve application role and clinic authorization from verified Firestore application records and preserve their source paths/timestamps. Any missing or conflicting mapping must be reported, not guessed.
+Only after the project owner confirms the exact Firebase project and grants the narrow user-list permission. GitHub Actions never queries production Auth.
 
-## Credential and identity handling rules
+```powershell
+npm ci --prefix clinic-api
+gcloud auth application-default login
+$env:CLINIC_PROJECT_ID = "YOUR_CONFIRMED_FIREBASE_PROJECT_ID"
+$env:FIREBASE_AUTH_ACCESS_TOKEN = (gcloud auth application-default print-access-token)
 
-- Preserve Firebase UIDs as identity keys wherever possible because clinic ownership, doctor records, and memberships reference UIDs.
-- Do not export Firebase ID tokens, refresh tokens, OAuth access tokens, provider secrets, MFA secrets, or session credentials.
-- Do not attempt to transfer Firebase refresh sessions into the new authentication system.
-- Do not assume a Firebase/Google credential can be copied into the first-party PBKDF2 password fields. Google sign-in identities must use the new system's verified Google OIDC/account-claim flow.
-- Do not export or migrate Firebase password hashes/salts as if they were compatible with the new PBKDF2 password verifier. A credential migration requires an explicitly verified compatible algorithm and test vectors; otherwise use a deliberate account-claim/password-setup path.
-- Never invent a password, hash, salt, role, status, or timestamp. A null password credential is not permission to silently activate an account.
-- Treat email as an identity attribute, not sufficient proof to merge two different UIDs. Account linking must require verified identity and conflict handling.
+New-Item -ItemType Directory -Force "C:\ClinicQueue-Backups" | Out-Null
+npm run export:firebase-auth:read-only --prefix clinic-api -- --output "C:\ClinicQueue-Backups\firebase-auth-inventory.json"
 
-## Safe implementation sequence
+Remove-Item Env:FIREBASE_AUTH_ACCESS_TOKEN
+Remove-Item Env:CLINIC_PROJECT_ID
+```
 
-1. Confirm the Firebase project and the least-privilege Auth user-list permission with the project owner. No production Auth query is run by GitHub Actions.
-2. Implement a separate read-only Auth inventory exporter, not mixed into the Firestore document reader. It should paginate users, preserve UID and source metadata, emit only the approved identity fields, and redact credentials/secrets by construction.
-3. Join Auth identities to Firestore application profiles using exact UID. Report missing profiles, duplicate emails, conflicting roles, disabled users, and missing timestamps without assigning defaults.
-4. Define and test the mapping into both D1 user tables. Keep the raw Auth inventory separate from migrator input until every required field has a verified source.
-5. Use controlled synthetic fixtures for CI only. Never put production Auth exports, credentials, or user data in GitHub artifacts or logs.
-6. Keep all migration execution dry-run only until the user separately authorizes a reviewed migration and cutover.
+Keep the output encrypted and access-restricted. Never commit it, upload it as a GitHub artifact, or paste it into chat. Do not grant password-hash access; this exporter does not need it.
+
+## Identity and credential rules
+
+- Preserve Firebase UIDs because clinic ownership, doctor records, and memberships reference UIDs.
+- Never export ID tokens, refresh tokens, OAuth access tokens, provider secrets, MFA secrets, or session credentials.
+- Do not transfer Firebase refresh sessions.
+- Do not copy Google credentials into PBKDF2 password fields. Use verified Google OIDC/account claim.
+- Do not migrate Firebase password hashes/salts as if compatible with the new PBKDF2 verifier.
+- Never invent password credentials, role, status, or timestamps.
+- Email alone is insufficient proof to merge UIDs; require verified identity and conflict handling.
+
+## Safe sequence
+
+1. Confirm project and least-privilege Auth user-list permission.
+2. Run the read-only Auth inventory manually only after confirmation.
+3. Join identities to Firestore profiles by exact UID; report missing profiles, duplicate emails, conflicting roles, disabled users, and missing timestamps.
+4. Define/test mapping to both D1 user tables. Keep raw Auth inventory separate from migrator input until every required field has a verified source.
+5. Use synthetic fixtures in CI only. Never put production exports or credentials in CI artifacts/logs.
+6. Keep migration dry-run until separately authorized.
 
 ## Current readiness
 
-- Firebase Auth export utility: not implemented.
-- Production Firebase Auth data: not queried.
-- Application role/status/timestamp join: unresolved and must be proven from Firestore records.
-- Firebase password credential portability: not established; do not migrate hashes.
-- Google identity continuity: requires the verified first-party OIDC/account-claim path and UID conflict tests.
+- Auth inventory exporter: implemented and covered by synthetic tests; no production Auth query has run.
+- Production Auth data: not queried.
+- Role/status/timestamp join: unresolved.
+- Password portability: not established.
+- Google identity continuity: requires verified first-party OIDC/account-claim and UID conflict tests.
 - Cloudflare deployment/cutover: not authorized.
 
-This document is an audit and implementation contract, not an instruction to run an export or alter production accounts.
+This is an audit and implementation contract, not an instruction to query production or alter accounts.

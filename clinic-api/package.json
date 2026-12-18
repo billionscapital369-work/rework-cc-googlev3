@@ -1,16 +1,11 @@
 {
-  "name": "clinicqueue-licensed-api",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "test": "node --check src/index.js && node --check src/firestore-rest.js && node --test test/*.test.js",
-    "deploy": "wrangler deploy",
-    "export:firestore:read-only": "node scripts/firestore-source-export.mjs"
+  "name":"clinicqueue-licensed-api","private":true,"type":"module",
+  "scripts":{
+    "test":"node --check src/index.js && node --check src/firestore-rest.js && node --check scripts/firebase-auth-source-export.mjs && node --test test/*.test.js",
+    "deploy":"wrangler deploy",
+    "export:firestore:read-only":"node scripts/firestore-source-export.mjs",
+    "export:firebase-auth:read-only":"node scripts/firebase-auth-source-export.mjs"
   },
-  "dependencies": {
-    "jose": "^5.9.6"
-  },
-  "devDependencies": {
-    "wrangler": "^3.100.0"
-  }
+  "dependencies":{"jose":"^5.9.6"},
+  "devDependencies":{"wrangler":"^3.100.0"}
 }
