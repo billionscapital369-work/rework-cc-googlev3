@@ -8,7 +8,7 @@ The exporter recursively discovers collection IDs beneath the database root and 
 
 Firestore's `documents:listCollectionIds` REST method uses HTTP POST, but it is a read-only listing operation: it only returns collection IDs and does not create, update, or delete data. Document listing continues to use GET. The exporter uses POST only for this documented discovery method and GET for document pages. See the [Firestore REST API reference](https://firebase.google.com/docs/firestore/reference/rest/v1/projects.databases.documents/listCollectionIds).
 
-The exporter never requests a collection whose ID is exactly `patientTokens), at any nesting level. It records that collection as `excluded_sensitive` without reading its documents. Firebase Authentication users are not included and require a separate export.
+The exporter never requests a collection whose ID is exactly `patientTokens` at any nesting level. It records that collection as `excluded_sensitive` without reading its documents. Firebase Authentication users are not included and require a separate export.
 
 ## Access prerequisites
 

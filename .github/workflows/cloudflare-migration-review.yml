@@ -75,4 +75,6 @@ jobs:
           grep -q 'listCollectionIds' clinic-api/scripts/firestore-source-export.mjs
           grep -q 'SENSITIVE_COLLECTION_IDS' clinic-api/scripts/firestore-source-export.mjs
           test -f docs/cloudflare/FIRESTORE_READ_ONLY_EXPORT.md
+          test -f docs/cloudflare/FIREBASE_AUTH_EXPORT_AND_ACCOUNT_CLAIM.md
+          grep -q "Firebase Auth export utility: not implemented" docs/cloudflare/FIREBASE_AUTH_EXPORT_AND_ACCOUNT_CLAIM.md
           echo "Recursive read-only exporter and handling safeguards are present."
