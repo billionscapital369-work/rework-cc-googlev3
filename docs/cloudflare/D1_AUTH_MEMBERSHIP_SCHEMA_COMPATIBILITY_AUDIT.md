@@ -32,3 +32,22 @@ The existing D1 schema can represent multiple clinic memberships for one UID and
 ## Safety
 
 This is a schema/code audit only. No live Firebase reads/writes, D1 writes, Cloudflare resources, deployment, or production cutover. Master Licence Control remains separate and unchanged.
+
+
+## Runtime authorization contract audit (follow-up)
+
+A targeted source trace of the current Cloudflare prototype confirms that the global-role conflict is not only a schema concern:
+
+- `auth-service.js` invitation acceptance updates `auth_users.role` to the invited clinic role, then adds clinic-scoped membership flags. A user invited into a second clinic with a different role would overwrite the first global role.
+- The same service resolves one "primary" clinic membership and places the global `auth_users.role` into access-token claims and the login response. The primary clinic is selected by ordering, not by an explicit user-selected clinic context.
+- `index.js` clinic setup promotes a PATIENT global role to DOCTOR while creating an owner membership. This writes a clinic-specific role into the global identity record.
+- The `/me` endpoint returns the global role alongside a list of clinic memberships. It does not define a selected-clinic role contract.
+- Request authorization code does inspect clinic membership flags for a requested clinic, which is a safer clinic-scoped basis; however, JWT validation still requires one of the global role enum values.
+
+Therefore, changing only the SQL column to nullable or removing it would break existing auth/token consumers or leave ambiguous claims. The eventual correction must be an end-to-end versioned authorization contract: identity status remains global; clinic roles are resolved from the selected clinic membership; platform-admin authority remains a separate verified source; tokens and API checks must bind role claims to an explicit clinic context. No such runtime change is included in this audit commit.
+
+## Platform-admin writer trace
+
+- Android `ClinicRepository.isPlatformAdmin` reads `admins/{uid}` by document ID; this is a read, not a writer.
+- Firestore rules allow individual `get`, deny `list`, and restrict create/update/delete to the bootstrapped-admin condition.
+- The targeted repository trace did not identify an ordinary client-side admin writer. A complete platform-admin inventory still cannot be inferred from client code or list access. Do not synthesize admin rows from hardcoded bootstrap email checks.
