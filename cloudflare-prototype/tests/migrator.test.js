@@ -487,7 +487,8 @@ test("Firestore-to-D1 Migrator: rejects non-empty collections without verified c
   assert.equal(report.categories.clinics.validCount, 0);
   assert.equal(report.categories.clinics.rejectedCount, 3);
   assert.deepEqual(report.unimplementedCollections, [
-    { clinicId: "clinic-patient-dir", collection: "patientDirectory", sourceCount: 1 }
+    { clinicId: "clinic-patient-dir", collection: "patientDirectory", sourceCount: 1 },
+    { clinicId: "clinic-tokens", collection: "patientTokens", sourceCount: 1 }
   ]);
   assert.ok(report.rejectedRecords.some((r) => r.reason === "CLINIC_INVALID_UNMIGRATED_COLLECTION:clinic-campaigns-malformed:campaigns"));
   assert.ok(report.rejectedRecords.some((r) => r.reason === "CLINIC_UNMIGRATED_COLLECTION_PRESENT:clinic-tokens:patientTokens:1"));
