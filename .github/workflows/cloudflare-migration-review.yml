@@ -42,18 +42,21 @@ jobs:
       - name: Confirm prototype deployment bindings remain unprovisioned
         shell: bash
         run: |
-          if grep -Eq '^[[:space:]]*\[\[d1_databases\]\]|^[[:space:]]*\[\[durable_objects\.bindings\]\]' cloudflare-prototype/wrangler.toml; then
+          if grep -Eq '^[[:space:]]*\\[\\[d1_databases\\]\\]|^[[:space:]]*\\[\\[durable_objects\\.bindings\\]\\]' cloudflare-prototype/wrangler.toml; then
             echo "::error::Prototype Wrangler config contains active Cloudflare resource bindings."
             exit 1
           fi
           echo "No active D1 or Durable Object bindings found; this workflow does not deploy or access production."
           test -f clinic-api/scripts/firestore-source-export.mjs
           test -f clinic-api/scripts/firebase-auth-source-export.mjs
+          test -f clinic-api/scripts/firebase-auth-firestore-reconcile.mjs
           grep -q 'method: "GET"' clinic-api/scripts/firestore-source-export.mjs
           grep -q 'method: "POST"' clinic-api/scripts/firestore-source-export.mjs
           grep -q 'listCollectionIds' clinic-api/scripts/firestore-source-export.mjs
           grep -q 'accounts:batchGet' clinic-api/scripts/firebase-auth-source-export.mjs
           grep -q 'method: "GET"' clinic-api/scripts/firebase-auth-source-export.mjs
+          grep -q 'matching:"exact-uid-only"' clinic-api/scripts/firebase-auth-firestore-reconcile.mjs
           test -f docs/cloudflare/FIRESTORE_READ_ONLY_EXPORT.md
           test -f docs/cloudflare/FIREBASE_AUTH_EXPORT_AND_ACCOUNT_CLAIM.md
+          test -f docs/cloudflare/FIREBASE_AUTH_FIRESTORE_RECONCILIATION.md
           grep -q 'Production Auth data: not queried' docs/cloudflare/FIREBASE_AUTH_EXPORT_AND_ACCOUNT_CLAIM.md
