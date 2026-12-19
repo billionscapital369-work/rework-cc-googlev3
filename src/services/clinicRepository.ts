@@ -1356,7 +1356,10 @@ export function subscribeToClinicState(
         ),
       );
     } else {
+      let publicDoctorFetchInFlight = false;
       const fetchPublicDoctors = async () => {
+        if (document.visibilityState !== 'visible' || publicDoctorFetchInFlight) return;
+        publicDoctorFetchInFlight = true;
         try {
           const token = await firebaseAuth?.currentUser?.getIdToken(false);
           if (!token) return;
@@ -1371,10 +1374,12 @@ export function subscribeToClinicState(
           onChange({ doctors: sortDoctorsWithDoctor1First(list) });
         } catch {
           // ignore background refresh error
+        } finally {
+          publicDoctorFetchInFlight = false;
         }
       };
       void fetchPublicDoctors();
-      doctorTimer = window.setInterval(fetchPublicDoctors, 30_000);
+      doctorTimer = window.setInterval(fetchPublicDoctors, 120_000);
     }
 
     if (receptionOrOwner) {

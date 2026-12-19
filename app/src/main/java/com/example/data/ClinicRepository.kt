@@ -264,7 +264,7 @@ class ClinicRepository(
         } else {
             while (true) {
                 emit(fetchClinicDoctors(clinicId))
-                delay(30_000L)
+                delay(120_000L)
             }
         }
     }

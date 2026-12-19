@@ -728,8 +728,15 @@ export default function App() {
       return;
     }
     let disposed = false;
+    let doctorsRequestInFlight = false;
+    let lastDoctorsFetchAt = 0;
 
     const loadDoctorsRest = async () => {
+      const now = Date.now();
+      if (disposed || document.visibilityState !== "visible" || doctorsRequestInFlight ||
+          (lastDoctorsFetchAt > 0 && now - lastDoctorsFetchAt < 120_000)) return;
+      doctorsRequestInFlight = true;
+      lastDoctorsFetchAt = now;
       try {
         const user = auth?.currentUser;
         if (!user) return;
@@ -762,11 +769,13 @@ export default function App() {
           setDoctorDiagnostics(null);
           setDoctorError(e instanceof Error ? e.message : "Doctor directory unavailable.");
         }
+      } finally {
+        doctorsRequestInFlight = false;
       }
     };
 
     void loadDoctorsRest();
-    const refreshId = window.setInterval(() => { void loadDoctorsRest(); }, 60_000);
+    const refreshId = window.setInterval(() => { void loadDoctorsRest(); }, 120_000);
     const refreshWhenVisible = () => {
       if (document.visibilityState === "visible") void loadDoctorsRest();
     };
@@ -968,7 +977,14 @@ export default function App() {
 
     if (!clinicId || !doctorId || !date || !ready || !auth?.currentUser) return;
     let disposed = false;
-    const refresh = async () => {
+    let availabilityRequestInFlight = false;
+    let lastAvailabilityRefreshAt = 0;
+    const refresh = async (force = false) => {
+      if (disposed || document.visibilityState !== "visible" || availabilityRequestInFlight) return;
+      const now = Date.now();
+      if (!force && lastAvailabilityRefreshAt > 0 && now - lastAvailabilityRefreshAt < 120_000) return;
+      availabilityRequestInFlight = true;
+      lastAvailabilityRefreshAt = now;
       try {
         const response = await fetch(
           CLINIC_API_URL +
@@ -991,13 +1007,20 @@ export default function App() {
         if (!disposed) {
           setAvailabilityError(e instanceof Error ? e.message : "Availability unavailable.");
         }
+      } finally {
+        availabilityRequestInFlight = false;
       }
     };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 20000);
+    void refresh(true);
+    const timer = window.setInterval(() => void refresh(), 120_000);
+    const refreshWhenVisible = () => { if (document.visibilityState === "visible") void refresh(); };
+    window.addEventListener("focus", refreshWhenVisible);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      window.removeEventListener("focus", refreshWhenVisible);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, [clinicId, doctorId, date, ready, cfApi, cfRefreshTick]);
 
@@ -1013,7 +1036,15 @@ export default function App() {
       return;
     }
     let disposed = false;
-    const refreshCalendar = async () => {
+    let calendarRequestInFlight = false;
+    let lastCalendarRefreshAt = 0;
+    const refreshCalendar = async (force = false) => {
+      if (disposed || document.visibilityState !== "visible" || calendarRequestInFlight) return;
+      const now = Date.now();
+      if (!force && lastCalendarRefreshAt > 0 && now - lastCalendarRefreshAt < 5 * 60_000) return;
+      calendarRequestInFlight = true;
+      lastCalendarRefreshAt = now;
+      try {
       const dateKeys = Array.from({ length: 14 }, (_, index) => addDays(todayKey(), index));
       const user = auth?.currentUser;
       if (!user) return;
@@ -1036,8 +1067,11 @@ export default function App() {
         const resolved = Object.fromEntries(entries.filter((entry): entry is readonly [string, ResolvedAvailability] => entry !== null));
         setRestAvailabilityByDate(resolved);
       }
+      } finally {
+        calendarRequestInFlight = false;
+      }
     };
-    void refreshCalendar();
+    void refreshCalendar(true);
     const refreshWhenVisible = () => {
       if (document.visibilityState === "visible") void refreshCalendar();
     };
