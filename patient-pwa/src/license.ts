@@ -162,6 +162,9 @@ export async function verifyPwaSessionWithApi(params: {
         Authorization: "Bearer " + params.idToken,
         "Content-Type": "application/json"
       },
+      signal: typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(12000)
+        : undefined,
       body: JSON.stringify({ projectId: params.projectId })
     });
     const rawText = await response.text();

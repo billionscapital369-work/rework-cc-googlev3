@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
-import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, type Auth } from "firebase/auth";
+import { getAuth, signInAnonymously, signInWithCustomToken, onIdTokenChanged, type Auth } from "firebase/auth";
 import {
   getFirestore,
   doc,
@@ -337,9 +337,19 @@ export default function App() {
   const t=(key:string)=>UI_TEXT[language][key]||UI_TEXT.ENGLISH[key]||key;
   useEffect(()=>{window.localStorage.setItem("clinicqueue-patient-language",language);document.documentElement.lang=language==="KANNADA"?"kn":language==="HINDI"?"hi":language==="MARATHI"?"mr":"en";},[language]);
   const [ready, setReady] = useState(false);
+  const [portalRetryTick, setPortalRetryTick] = useState(0);
+  const [portalRetrying, setPortalRetrying] = useState(false);
   const [error, setError] = useState("");
   const [syncWarning, setSyncWarning] = useState("");
   const [blockedTitle, setBlockedTitle] = useState("Licence verification required");
+  const retryPortalConnection = () => {
+    setPortalRetrying(true);
+    setReady(false);
+    setError("");
+    setSyncWarning("");
+    setClinicsLoaded(false);
+    setPortalRetryTick(value => value + 1);
+  };
   const requestedClinicId = useState(() => new URLSearchParams(window.location.search).get("clinicId")?.trim() || DEFAULT_CLINIC_ID)[0];
   const [clinics, setClinics] = useState<Clinic[]>([]);
   const [clinicsLoaded, setClinicsLoaded] = useState(false);
@@ -455,6 +465,7 @@ export default function App() {
           const outcome = evaluatePwaSessionResponse(httpStatus, payload);
           if (outcome.kind === "blocked") {
             setReady(false);
+            setPortalRetrying(false);
             setBlockedTitle(outcome.title);
             setError(outcome.message);
             if (outcome.temporary && attempt < 3) {
@@ -463,11 +474,13 @@ export default function App() {
             return;
           }
           setError("");
+          setPortalRetrying(false);
           setBlockedTitle("Licence verification required");
           setReady(true);
         } catch (e) {
           if (!disposed) {
             setReady(false);
+            setPortalRetrying(false);
             setBlockedTitle("Clinic connection unavailable");
             setError(e instanceof Error ? e.message : "Clinic licence verification failed. Please retry.");
             if (attempt < 3) {
@@ -499,6 +512,7 @@ export default function App() {
         }
         if (outcome.kind === "blocked") {
           setReady(false);
+          setPortalRetrying(false);
           setBlockedTitle(outcome.title);
           setError(outcome.message);
           if (outcome.temporary && attempt < 3) {
@@ -507,11 +521,13 @@ export default function App() {
           return;
         }
         setError("");
+        setPortalRetrying(false);
         setBlockedTitle("Licence verification required");
         setReady(true);
       } catch (e) {
         if (!disposed) {
           setReady(false);
+          setPortalRetrying(false);
           setBlockedTitle("Clinic connection unavailable");
           setError(e instanceof Error ? e.message : "Clinic licence verification failed. Please retry.");
           if (attempt < 3) {
@@ -520,7 +536,7 @@ export default function App() {
         }
       }
     };
-    const unsubAuth = onAuthStateChanged(auth, user => {
+    const unsubAuth = onIdTokenChanged(auth, user => {
       if (user) {
         void verifySession(user);
       } else {
@@ -535,7 +551,7 @@ export default function App() {
       disposed = true;
       unsubAuth();
     };
-  }, [cfApi]);
+  }, [cfApi, portalRetryTick]);
 
   // Periodic token/session refresh
   useEffect(() => {
@@ -547,6 +563,7 @@ export default function App() {
           const outcome = evaluatePwaSessionResponse(httpStatus, payload);
           if (outcome.kind === "blocked" && !outcome.temporary) {
             setReady(false);
+            setPortalRetrying(false);
             setBlockedTitle(outcome.title);
             setError(outcome.message);
           } else if (outcome.kind === "blocked") {
@@ -679,7 +696,7 @@ export default function App() {
     return () => {
       disposed = true;
     };
-  }, [ready, requestedClinicId]);
+  }, [ready, requestedClinicId, portalRetryTick]);
 
   // 3. Doctor directory (Cloudflare REST or Firebase Licensed API)
   useEffect(() => {
@@ -1320,10 +1337,10 @@ export default function App() {
         <div className="notice startup-status" role="status">
           <strong>{error ? blockedTitle : "Connecting to the clinic…"}</strong>
           <span>{error || "The patient portal is opening. You can keep this page open while it reconnects."}</span>
-          <button type="button" className="secondary startup-refresh" onClick={() => window.location.reload()}>Refresh portal</button>
+          <button type="button" className="secondary startup-refresh" onClick={retryPortalConnection} disabled={portalRetrying}>{portalRetrying ? "Reconnecting…" : "Retry connection"}</button>
         </div>
       )}
-      {error && <div className="alert" role="alert">{error} <button type="button" className="secondary startup-refresh" onClick={() => window.location.reload()}>Refresh portal</button></div>}
+      {error && <div className="alert" role="alert">{error} <button type="button" className="secondary startup-refresh" onClick={retryPortalConnection} disabled={portalRetrying}>{portalRetrying ? "Reconnecting…" : "Retry connection"}</button></div>}
       {syncWarning && <div className="alert" role="status">{syncWarning}</div>}
 
       {!clinicsLoaded && (
